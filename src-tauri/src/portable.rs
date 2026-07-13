@@ -816,10 +816,10 @@ fn install_tool(
         InstallType::PowershellScript => install_powershell_script_tool(app, tool),
     }?;
 
-    // npm installations validate their dynamically-resolved entry point in
-    // install_npm_tool. Archive and script installers use manifest-defined
-    // entry points, so verify those before exposing success to the UI.
-    if !matches!(tool.install.install_type, InstallType::Npm) && result.success {
+    // npm and PowerShell-script installations perform staged + final probes
+    // inside their transaction. Archive installers still need this generic
+    // manifest-defined entry-point verification.
+    if matches!(tool.install.install_type, InstallType::Archive) && result.success {
         if let Err(error) = verify_installed_tool(app, tool) {
             let detail = error.to_string();
             persist_action_state(app, tool, false, None, &detail)?;
@@ -863,7 +863,7 @@ fn install_npm_tool(
     // failure the previous install is restored and we surface an error.
     // Cross-device deploys leave `staging` in place so Bun-crash recovery can
     // promote it into a host SSD run-cache without re-reading the slow USB.
-    if let Err(error) = swap_npm_install_into_place(app, tool, &staging) {
+    if let Err(error) = swap_staged_install_into_place(app, tool, &staging) {
         let _ = remove_dir_all_retry(&staging);
         // Preserve prior error semantics: persist a failure state and return
         // a ToolCommandResult so the UI shows the message.
@@ -904,7 +904,7 @@ fn install_npm_tool(
     if let Err(error) = verify_installed_tool(app, &resolved_tool) {
         let mut detail = error.to_string();
         let staging_still_present = staging.exists();
-        if looks_like_bun_portable_crash(&detail) {
+        if looks_like_portable_binary_crash(&detail) {
             match promote_local_run_cache(
                 app,
                 &resolved_tool,
@@ -939,7 +939,7 @@ fn install_npm_tool(
         if local_run_note.is_none() {
             // Last resort: if staging still exists and this is a Bun portable
             // crash, try a direct copy to the host cache rather than failing.
-            if staging.exists() && looks_like_bun_portable_crash(&detail) {
+            if staging.exists() && looks_like_portable_binary_crash(&detail) {
                 let cache = host_run_cache_dir(&resolved_tool.id);
                 if cache.exists() {
                     let _ = remove_dir_all_retry(&cache);
@@ -981,7 +981,7 @@ fn install_npm_tool(
             // Best-effort rollback: ignore errors from file locks (the crashed
             // Bun process may still hold handles); the new install remains on
             // the portable drive and is functionally valid for transport.
-            if let Err(rollback_error) = rollback_npm_install(app, tool) {
+            if let Err(rollback_error) = rollback_staged_install(app, tool) {
                 detail.push_str(&format!("\n注意：回滚旧版本失败（文件可能被其他进程锁定），新版保留在 {}，不影响缓存运行。",
                     display_path(&app.path(&tool.base_path))));
                 let _ = rollback_error;
@@ -1012,7 +1012,7 @@ fn install_npm_tool(
         combined.push_str(&note);
     }
 
-    commit_npm_install(app, tool)?;
+    commit_staged_install(app, tool)?;
     persist_custom_tool_definition(app, &resolved_tool)?;
     persist_action_state(
         app,
@@ -1044,6 +1044,18 @@ fn install_npm_tool(
 /// latency of slow USB/removable drives, which previously caused installs to
 /// blow past NPM_INSTALL_TIMEOUT. The npm *cache* is also pointed at a local
 /// dir for the same reason.
+fn create_host_staging_dir(tool: &ToolDefinition, category: &str) -> Result<PathBuf, AppError> {
+    let staging_root = env::temp_dir().join("portable-ai-dev-kit").join(category);
+    fs::create_dir_all(&staging_root)?;
+    let unique = OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| "t".to_string())
+        .replace(':', "-");
+    let staging = staging_root.join(format!("{}-{}", tool.id, unique));
+    fs::create_dir_all(&staging)?;
+    Ok(staging)
+}
+
 fn install_npm_tool_to_staging(
     app: &AppState,
     settings: &Settings,
@@ -1059,16 +1071,7 @@ fn install_npm_tool_to_staging(
     let registry = resolve_registry(app, settings)?;
 
     // Stage on the LOCAL drive (env::temp_dir()), not on the portable drive.
-    let staging_root = env::temp_dir()
-        .join("portable-ai-dev-kit")
-        .join("npm-staging");
-    fs::create_dir_all(&staging_root)?;
-    let unique = OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .unwrap_or_else(|_| "t".to_string())
-        .replace(':', "-");
-    let staging = staging_root.join(format!("{}-{}", tool.id, unique));
-    fs::create_dir_all(&staging)?;
+    let staging = create_host_staging_dir(tool, "npm-staging")?;
     fs::write(
         staging.join("package.json"),
         "{\"name\":\"portable-ai-tool\",\"private\":true}\n",
@@ -1333,15 +1336,15 @@ fn persist_custom_tool_definition(app: &AppState, tool: &ToolDefinition) -> Resu
 /// Move a freshly-installed staging tree into the tool's final base path on
 /// the portable drive, with rollback to the previous install on failure.
 ///
-/// `staging` must contain the new `node_modules` (+ package.json). The previous
-/// install, if any, is preserved under <tool_id>-backup until the new tree is
-/// confirmed in place; it is removed on success and restored on failure.
+/// `staging` contains the complete replacement tool tree. The previous install,
+/// if any, is preserved under <tool_id>-backup until the new tree is confirmed
+/// in place; it is removed on success and restored on failure.
 ///
 /// On same-volume rename success, `staging` is consumed (now lives at the
 /// destination). On cross-device copy success, `staging` is intentionally
 /// left intact so the caller can promote it into a host SSD run-cache when
 /// the portable copy cannot execute (Bun sentinel crash on USB).
-fn swap_npm_install_into_place(
+fn swap_staged_install_into_place(
     app: &AppState,
     tool: &ToolDefinition,
     staging: &Path,
@@ -1424,7 +1427,7 @@ fn swap_npm_install_into_place(
     Ok(())
 }
 
-fn commit_npm_install(app: &AppState, tool: &ToolDefinition) -> Result<(), AppError> {
+fn commit_staged_install(app: &AppState, tool: &ToolDefinition) -> Result<(), AppError> {
     let backup = app.path(&format!("cache/extract/{}-backup", tool.id));
     if backup.exists() {
         remove_dir_all_retry(&backup)?;
@@ -1432,7 +1435,7 @@ fn commit_npm_install(app: &AppState, tool: &ToolDefinition) -> Result<(), AppEr
     Ok(())
 }
 
-fn rollback_npm_install(app: &AppState, tool: &ToolDefinition) -> Result<(), AppError> {
+fn rollback_staged_install(app: &AppState, tool: &ToolDefinition) -> Result<(), AppError> {
     let destination = app.path(&tool.base_path);
     let backup = app.path(&format!("cache/extract/{}-backup", tool.id));
     if destination.exists() {
@@ -1477,12 +1480,17 @@ fn remove_dir_all_retry(path: &Path) -> Result<(), AppError> {
     })))
 }
 
-fn looks_like_bun_portable_crash(detail: &str) -> bool {
+fn looks_like_portable_binary_crash(detail: &str) -> bool {
     let lower = detail.to_ascii_lowercase();
+    let go_runtime_fault = lower.contains("unexpected fault address")
+        && lower.contains("fatal error: fault")
+        && (lower.contains("internal/runtime/maps.memhashaes")
+            || lower.contains("signal 0xc0000005"));
     lower.contains("sentinel mismatch")
         || lower.contains("bun has crashed")
         || lower.contains("not compatible with the version of windows")
         || (lower.contains("panic(main thread)") && lower.contains("bun"))
+        || go_runtime_fault
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2091,13 +2099,8 @@ fn install_powershell_script_tool(
         .script_url
         .as_ref()
         .ok_or_else(|| AppError::Message(format!("{} 未配置安装脚本地址", tool.name)))?;
-    let destination = app.path(&tool.base_path);
-    fs::create_dir_all(&destination)?;
-
-    let script_path = app.path("cache/downloads/install_temp.ps1");
-    if let Some(parent) = script_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let staging = create_host_staging_dir(tool, "script-staging")?;
+    let script_path = staging.join("install.ps1");
 
     // Download the PowerShell script
     let mut download = Command::new("powershell.exe");
@@ -2119,7 +2122,7 @@ fn install_powershell_script_tool(
     let download_output = match run_command_with_timeout(download, DOWNLOAD_TIMEOUT) {
         Some(output) => output,
         None => {
-            let _ = fs::remove_file(&script_path);
+            let _ = remove_dir_all_retry(&staging);
             let combined = format!("{} 脚本下载超时，请检查网络后重试。", tool.name);
             persist_action_state(app, tool, false, Some(script_url.to_string()), &combined)?;
             return Ok(ToolCommandResult {
@@ -2132,7 +2135,7 @@ fn install_powershell_script_tool(
         }
     };
     if !download_output.status.success() {
-        let _ = fs::remove_file(&script_path);
+        let _ = remove_dir_all_retry(&staging);
         let combined = command_output(&download_output);
         persist_action_state(app, tool, false, Some(script_url.to_string()), &combined)?;
         return Ok(ToolCommandResult {
@@ -2144,7 +2147,7 @@ fn install_powershell_script_tool(
         });
     }
     if let Err(error) = verify_download_integrity(tool, &script_path) {
-        let _ = fs::remove_file(&script_path);
+        let _ = remove_dir_all_retry(&staging);
         let combined = error.to_string();
         persist_action_state(app, tool, false, Some(script_url.to_string()), &combined)?;
         return Ok(ToolCommandResult {
@@ -2156,7 +2159,9 @@ fn install_powershell_script_tool(
         });
     }
 
-    // Execute the PowerShell script with argument `--dir <destination>`
+    // Install into host-local staging first. Both the destination and TEMP
+    // stay off the removable drive until the binary has passed its first
+    // version probe.
     let mut run = Command::new("powershell.exe");
     run.arg("-NoProfile")
         .arg("-ExecutionPolicy")
@@ -2164,17 +2169,19 @@ fn install_powershell_script_tool(
         .arg("-File")
         .arg(display_path(&script_path))
         .arg("--dir")
-        .arg(display_path(&destination));
+        .arg(display_path(&staging));
     for arg in &tool.install.script_args {
         run.arg(arg);
     }
 
     apply_portable_env(app, &mut run);
+    let host_temp = display_path(&env::temp_dir());
+    run.env("TEMP", &host_temp).env("TMP", &host_temp);
 
     let run_output = match run_command_with_timeout(run, SCRIPT_INSTALL_TIMEOUT) {
         Some(output) => output,
         None => {
-            let _ = fs::remove_file(&script_path);
+            let _ = remove_dir_all_retry(&staging);
             let combined = format!("{} 安装脚本执行超时，请检查脚本源后重试。", tool.name);
             persist_action_state(app, tool, false, Some(script_url.to_string()), &combined)?;
             return Ok(ToolCommandResult {
@@ -2186,22 +2193,117 @@ fn install_powershell_script_tool(
             });
         }
     };
-    let combined = command_output(&run_output);
-    let success = run_output.status.success();
+    let mut combined = command_output(&run_output);
 
-    // Clean up the temporary script file
+    // The installer script itself is not part of the deployed tool tree.
     let _ = fs::remove_file(&script_path);
 
-    persist_action_state(app, tool, success, Some(script_url.to_string()), &combined)?;
+    if !run_output.status.success() {
+        let _ = remove_dir_all_retry(&staging);
+        persist_action_state(app, tool, false, Some(script_url.to_string()), &combined)?;
+        return Ok(ToolCommandResult {
+            tool_id: tool.id.clone(),
+            action: "install".to_string(),
+            success: false,
+            message: format!("{} 安装脚本执行失败", tool.name),
+            output: combined,
+        });
+    }
+
+    if let Err(error) = verify_tool_at_root(app, tool, &staging, POST_DEPLOY_VERIFY_TIMEOUT) {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(&format!("本机 staging 验证失败：{}", error));
+        let _ = remove_dir_all_retry(&staging);
+        persist_action_state(app, tool, false, Some(script_url.to_string()), &combined)?;
+        return Ok(ToolCommandResult {
+            tool_id: tool.id.clone(),
+            action: "install".to_string(),
+            success: false,
+            message: format!("{} 安装后验证失败", tool.name),
+            output: combined,
+        });
+    }
+
+    if let Err(error) = swap_staged_install_into_place(app, tool, &staging) {
+        let _ = remove_dir_all_retry(&staging);
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(&format!("部署到便携盘失败：{}", error));
+        persist_action_state(app, tool, false, Some(script_url.to_string()), &combined)?;
+        return Ok(ToolCommandResult {
+            tool_id: tool.id.clone(),
+            action: "install".to_string(),
+            success: false,
+            message: format!("{} 部署失败", tool.name),
+            output: combined,
+        });
+    }
+
+    let mut local_run = false;
+    if let Err(error) = verify_installed_tool(app, tool) {
+        let mut detail = error.to_string();
+        if looks_like_portable_binary_crash(&detail) && staging.exists() {
+            match promote_local_run_cache(app, tool, Some(&staging)).and_then(|cache| {
+                verify_tool_at_root(app, tool, &cache, POST_DEPLOY_VERIFY_TIMEOUT)?;
+                register_local_run_tool(app, tool)?;
+                Ok(cache)
+            }) {
+                Ok(cache) => {
+                    local_run = true;
+                    if !combined.is_empty() {
+                        combined.push('\n');
+                    }
+                    combined.push_str(&format!(
+                        "{} 的便携盘副本无法可靠运行，已启用本机 SSD 运行缓存：{}",
+                        tool.name,
+                        display_path(&cache)
+                    ));
+                }
+                Err(cache_error) => {
+                    detail.push_str(&format!("\n本机运行缓存验证也失败：{}", cache_error));
+                }
+            }
+        }
+
+        if !local_run {
+            let _ = rollback_staged_install(app, tool);
+            if staging.exists() {
+                let _ = remove_dir_all_retry(&staging);
+            }
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str(&detail);
+            persist_action_state(app, tool, false, Some(script_url.to_string()), &combined)?;
+            return Ok(ToolCommandResult {
+                tool_id: tool.id.clone(),
+                action: "install".to_string(),
+                success: false,
+                message: format!("{} 安装后验证失败", tool.name),
+                output: combined,
+            });
+        }
+    } else {
+        unregister_local_run_tool(app, &tool.id);
+    }
+
+    commit_staged_install(app, tool)?;
+    if staging.exists() {
+        let _ = remove_dir_all_retry(&staging);
+    }
+    persist_action_state(app, tool, true, Some(script_url.to_string()), &combined)?;
 
     Ok(ToolCommandResult {
         tool_id: tool.id.clone(),
         action: "install".to_string(),
-        success,
-        message: if success {
-            format!("{} 已安装", tool.name)
+        success: true,
+        message: if local_run {
+            format!("{} 已安装（本机运行缓存模式）", tool.name)
         } else {
-            format!("{} 安装脚本执行失败", tool.name)
+            format!("{} 已安装并验证可运行", tool.name)
         },
         output: combined,
     })
@@ -5066,7 +5168,7 @@ async function checkForUpdates(runningProcess, exitListener) {
 
     #[test]
     fn npm_install_failure_preserves_existing_install_via_rollback() {
-        // swap_npm_install_into_place must restore the previous install when the
+        // swap_staged_install_into_place must restore the previous install when the
         // final move fails. We force a failure by moving the staging tree out
         // from under the swap call so fs::rename(staging, destination) hits a
         // "file not found" error, exercising the rollback branch.
@@ -5115,7 +5217,7 @@ async function checkForUpdates(runningProcess, exitListener) {
         let _ = fs::remove_dir_all(&moved_staging);
         fs::rename(&staging, &moved_staging).unwrap();
 
-        let result = swap_npm_install_into_place(&app, &tool, &staging);
+        let result = swap_staged_install_into_place(&app, &tool, &staging);
         assert!(result.is_err(), "swap should fail when rename is blocked");
 
         // Rollback restored the original install tree.
@@ -5178,7 +5280,7 @@ async function checkForUpdates(runningProcess, exitListener) {
         fs::create_dir_all(staging.join("node_modules/.bin")).unwrap();
         fs::write(staging.join("node_modules/.bin").join("codex.cmd"), "new").unwrap();
 
-        swap_npm_install_into_place(&app, &tool, &staging).unwrap();
+        swap_staged_install_into_place(&app, &tool, &staging).unwrap();
 
         // New tree is in place at destination.
         let new_bin = destination.join("node_modules/.bin/codex.cmd");
@@ -5196,7 +5298,7 @@ async function checkForUpdates(runningProcess, exitListener) {
             "backup must remain until final probe passes"
         );
 
-        commit_npm_install(&app, &tool).unwrap();
+        commit_staged_install(&app, &tool).unwrap();
         assert!(!backup.exists(), "backup must be removed only after commit");
     }
 
@@ -5237,8 +5339,8 @@ async function checkForUpdates(runningProcess, exitListener) {
         fs::create_dir_all(staging.join("node_modules")).unwrap();
         fs::write(staging.join("node_modules/marker.txt"), "new").unwrap();
 
-        swap_npm_install_into_place(&app, &tool, &staging).unwrap();
-        rollback_npm_install(&app, &tool).unwrap();
+        swap_staged_install_into_place(&app, &tool, &staging).unwrap();
+        rollback_staged_install(&app, &tool).unwrap();
 
         assert_eq!(
             fs::read_to_string(destination.join("node_modules/marker.txt")).unwrap(),
@@ -5248,14 +5350,107 @@ async function checkForUpdates(runningProcess, exitListener) {
     }
 
     #[test]
-    fn bun_portable_crash_signature_is_detected() {
+    fn portable_binary_crash_signatures_are_detected() {
         let sample = r#"panic(main thread): sentinel mismatch: expected 0, found 7
 oh no: Bun has crashed. This indicates a bug in Bun, not your code."#;
-        assert!(looks_like_bun_portable_crash(sample));
-        assert!(looks_like_bun_portable_crash(
+        assert!(looks_like_portable_binary_crash(sample));
+        assert!(looks_like_portable_binary_crash(
             "This version of F:\\BXAI\\tools\\opencode.exe is not compatible with the version of Windows you're running."
         ));
-        assert!(!looks_like_bun_portable_crash("npm ERR! code ETARGET"));
+        assert!(looks_like_portable_binary_crash(
+            r#"unexpected fault address 0xffffffffffffffff
+fatal error: fault
+[signal 0xc0000005 code=0x0 addr=0xffffffffffffffff pc=0x140013cdf]
+internal/runtime/maps.memHashAES()"#
+        ));
+        assert!(!looks_like_portable_binary_crash(
+            "fatal error: fault while parsing a user configuration"
+        ));
+        assert!(!looks_like_portable_binary_crash("npm ERR! code ETARGET"));
+    }
+
+    #[test]
+    fn powershell_script_staging_is_created_outside_the_portable_root() {
+        let (_temp, app) = fixture();
+        let tool = ToolDefinition {
+            id: "antigravity".to_string(),
+            name: "Antigravity CLI".to_string(),
+            kind: ToolKind::AiCli,
+            required: false,
+            base_path: "tools/antigravity".to_string(),
+            package_name: None,
+            version_command: vec!["agy.exe".to_string(), "--version".to_string()],
+            host_version_command: vec!["agy".to_string(), "--version".to_string()],
+            bin_paths: vec!["agy.exe".to_string()],
+            run_command: vec!["agy.exe".to_string()],
+            login_command: vec!["agy.exe".to_string(), "login".to_string()],
+            install: InstallDefinition {
+                install_type: InstallType::PowershellScript,
+                depends_on: vec![],
+                archive_name: None,
+                installer_type: None,
+                urls: BTreeMap::new(),
+                script_url: Some("https://example.invalid/install.ps1".to_string()),
+                script_args: vec![],
+                sha256: None,
+            },
+        };
+
+        let staging = create_host_staging_dir(&tool, "script-staging").unwrap();
+        assert!(staging.starts_with(env::temp_dir()));
+        assert!(!staging.starts_with(&app.root));
+        assert!(staging.is_dir());
+        assert!(staging
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("antigravity-")));
+        remove_dir_all_retry(&staging).unwrap();
+    }
+
+    #[test]
+    fn powershell_script_staging_can_become_a_local_run_cache() {
+        let (_temp, app) = fixture();
+        let tool = ToolDefinition {
+            id: "test-antigravity-script".to_string(),
+            name: "Antigravity CLI".to_string(),
+            kind: ToolKind::AiCli,
+            required: false,
+            base_path: "tools/antigravity".to_string(),
+            package_name: None,
+            version_command: vec!["agy.exe".to_string(), "--version".to_string()],
+            host_version_command: vec!["agy".to_string(), "--version".to_string()],
+            bin_paths: vec!["agy.exe".to_string()],
+            run_command: vec!["agy.exe".to_string()],
+            login_command: vec!["agy.exe".to_string(), "login".to_string()],
+            install: InstallDefinition {
+                install_type: InstallType::PowershellScript,
+                depends_on: vec![],
+                archive_name: None,
+                installer_type: None,
+                urls: BTreeMap::new(),
+                script_url: Some("https://example.invalid/install.ps1".to_string()),
+                script_args: vec![],
+                sha256: None,
+            },
+        };
+        let staging = create_host_staging_dir(&tool, "script-staging-test").unwrap();
+        fs::write(staging.join("agy.exe"), "verified").unwrap();
+
+        let cache = promote_local_run_cache(&app, &tool, Some(&staging)).unwrap();
+        register_local_run_tool(&app, &tool).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(cache.join("agy.exe")).unwrap(),
+            "verified"
+        );
+        assert_eq!(read_run_cache_stamp(&cache).as_deref(), Some("unknown"));
+        assert!(is_local_run_tool(&app, "test-antigravity-script"));
+        assert_eq!(
+            resolve_tool_relative(&app, &tool, "agy.exe"),
+            cache.join("agy.exe")
+        );
+
+        unregister_local_run_tool(&app, "test-antigravity-script");
     }
 
     #[test]
