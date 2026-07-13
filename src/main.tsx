@@ -307,7 +307,7 @@ function App() {
   }, [load, t, setLog]);
 
   const refresh = useCallback(async () => {
-    if (refreshing) return;
+    if (refreshing || marketplaceBusy !== null || busyAction !== null) return;
     setRefreshing(true);
     setLog(t('refreshing'));
     try {
@@ -320,7 +320,7 @@ function App() {
     } finally {
       if (isMountedRef.current) setRefreshing(false);
     }
-  }, [load, refreshing, t, setLog, pushToast]);
+  }, [load, refreshing, marketplaceBusy, busyAction, t, setLog, pushToast]);
 
   const exportDiagnostics = useCallback(async () => {
     if (exportingDiagnostics) return;
@@ -484,12 +484,18 @@ function App() {
   async function handleMarketplaceInstall(tool: MarketplaceTool) {
     if (marketplaceBusy !== null) return;
     setMarketplaceBusy(tool.id);
+    setInstallElapsed(0);
+    const startTime = Date.now();
+    installTimerRef.current = window.setInterval(() => {
+      setInstallElapsed(Math.floor((Date.now() - startTime) / 1000));
+    }, 1000);
     setLog(`${t('installingFromMarket')}: ${tool.name}...`);
     try {
       const result = await invoke<ToolCommandResult>('install_marketplace_tool', {
         id: tool.id,
         name: tool.name,
         packageName: tool.packageName,
+        timeoutSecs: settingsValues.installTimeout,
       });
       if (!isMountedRef.current) return;
       const combined = [result.message, result.output].filter(Boolean).join('\n');
@@ -506,7 +512,14 @@ function App() {
     } catch (error) {
       if (isMountedRef.current) { const message = extractErrorMessage(error, t); setLog(message); pushToast(message, 'error'); }
     } finally {
-      if (isMountedRef.current) setMarketplaceBusy(null);
+      if (installTimerRef.current !== null) {
+        window.clearInterval(installTimerRef.current);
+        installTimerRef.current = null;
+      }
+      if (isMountedRef.current) {
+        setMarketplaceBusy(null);
+        setInstallElapsed(0);
+      }
     }
   }
 
@@ -804,7 +817,7 @@ function App() {
               onClick={refresh}
               title={t('refreshStatus')}
               aria-label={t('refreshStatus')}
-              disabled={refreshing}
+              disabled={refreshing || marketplaceInstalling || busyAction !== null}
               aria-busy={refreshing}
             >
               <RefreshCw size={18} className={refreshing ? 'spin' : undefined} />
@@ -1277,7 +1290,13 @@ function App() {
                             onClick={() => handleMarketplaceInstall(tool)}
                           >
                             {marketplaceBusy === tool.id ? (
-                              <><Activity className='spin' size={15} /> {t('installing')}</>
+                              <>
+                                <Activity className='spin' size={15} />
+                                {t('installing')}
+                                <span className='install-timer'>
+                                  {t('installElapsed', { seconds: installElapsed })}
+                                </span>
+                              </>
                             ) : (
                               <><Download size={15} /> {t('install')}</>
                             )}

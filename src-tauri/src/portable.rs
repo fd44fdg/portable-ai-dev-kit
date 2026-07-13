@@ -20,9 +20,11 @@ const NPM_INSTALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3 * 60);
 const EXPAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 const SCRIPT_INSTALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const POST_DEPLOY_VERIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const MANIFEST_PATH: &str = "config/tool-manifest.json";
 const SETTINGS_PATH: &str = "config/app-settings.json";
 const STATE_PATH: &str = "state/tool-state.json";
+const LOCAL_RUN_REGISTRY_PATH: &str = "state/local-run-tools.json";
 const MARKETPLACE_PATH: &str = "config/marketplace.json";
 const DEFAULT_MARKETPLACE_JSON: &str = include_str!("../../config/marketplace.json");
 
@@ -614,6 +616,23 @@ fn spawn_terminal_command(
     purpose: &str,
     workspace_dir: Option<String>,
 ) -> Result<String, AppError> {
+    let use_local_run = is_local_run_tool(app, &tool.id);
+    let mut cache_note = String::new();
+    if use_local_run {
+        let cache_path = host_run_cache_dir(&tool.id);
+        let entry_point = tool
+            .bin_paths
+            .first()
+            .map(|rel| cache_path.join(rel.replace('/', "\\")));
+        let cache_cold = !cache_path.exists() || entry_point.is_none_or(|p| !p.is_file());
+        if cache_cold {
+            cache_note = format!(
+                "正在复制 {} 到本机 SSD 运行缓存（首次使用或版本更新），请稍候...\r\n",
+                tool.name
+            );
+        }
+        ensure_local_run_cache(app, tool)?;
+    }
     let exe = resolve_tool_relative(app, tool, &command[0]);
     if !exe.exists() {
         return Err(AppError::Message(format!("{} 尚未安装", tool.name)));
@@ -634,11 +653,13 @@ fn spawn_terminal_command(
 
     // Path of the tool executable relative to the kit root, so the .bat
     // resolves it from %KIT_ROOT% rather than a hard-coded drive letter.
+    // Local-run tools (Bun standalones) live under host LOCALAPPDATA instead.
     let exe_rel_to_root = exe
         .strip_prefix(&app.root)
         .ok()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| display_path(&exe));
+        .map(|p| p.display().to_string());
+    let exe_absolute = display_path(&exe);
+    let host_temp = display_path(&env::temp_dir());
 
     // Create the batch file launcher in state directory
     let bat_name = format!("run_{}.bat", tool.id);
@@ -651,6 +672,34 @@ fn spawn_terminal_command(
     // currently mounted on. This keeps the launcher correct when the
     // portable disk is plugged into a different machine with a new drive
     // letter (or when the user manually double-clicks a stale .bat).
+    //
+    // For Bun/OpenCode local-run mode we still redirect HOME/APPDATA into the
+    // portable kit, but TEMP/TMP and the executable itself stay on the host
+    // SSD — Bun panics when the standalone .exe is loaded from some USB volumes.
+    let (temp_lines, run_line) = if use_local_run || exe_rel_to_root.is_none() {
+        (
+            format!(
+                "set \"TEMP={host_temp}\"\r\n\
+                 set \"TMP={host_temp}\"\r\n\
+                 if not exist \"%TEMP%\" mkdir \"%TEMP%\" >nul 2>nul\r\n"
+            ),
+            format!("\"{exe}\" {args}\r\n", exe = exe_absolute, args = args),
+        )
+    } else {
+        (
+            "set \"TEMP=%KIT_ROOT%\\state\\temp\"\r\n\
+             set \"TMP=%KIT_ROOT%\\state\\temp\"\r\n\
+             if not exist \"%TEMP%\" mkdir \"%TEMP%\" >nul 2>nul\r\n"
+                .to_string(),
+            format!(
+                "\"%KIT_ROOT%\\{exe_rel}\" {args}\r\n",
+                exe_rel = exe_rel_to_root.ok_or_else(|| {
+                    AppError::Message(format!("无法解析 {} 的便携启动路径", tool.name))
+                })?,
+                args = args
+            ),
+        )
+    };
     let bat_content = format!(
         "@echo off\r\n\
          chcp 65001 >nul\r\n\
@@ -666,20 +715,18 @@ fn spawn_terminal_command(
          set \"XDG_CACHE_HOME=%KIT_ROOT%\\state\\xdg\\cache\"\r\n\
          set \"XDG_STATE_HOME=%KIT_ROOT%\\state\\xdg\\state\"\r\n\
          set \"XDG_DATA_HOME=%KIT_ROOT%\\state\\xdg\\data\"\r\n\
-         set \"TEMP=%KIT_ROOT%\\state\\temp\"\r\n\
-         set \"TMP=%KIT_ROOT%\\state\\temp\"\r\n\
+         {temp_lines}\
          set \"GIT_CONFIG_NOSYSTEM=1\"\r\n\
          set \"NPM_CONFIG_CACHE=%KIT_ROOT%\\cache\\npm\"\r\n\
          set \"NPM_CONFIG_PREFIX=%KIT_ROOT%\\apps\\node\"\r\n\
-         if not exist \"%TEMP%\" mkdir \"%TEMP%\" >nul 2>nul\r\n\
          if not exist \"%NPM_CONFIG_CACHE%\" mkdir \"%NPM_CONFIG_CACHE%\" >nul 2>nul\r\n\
          set \"PATH=%KIT_ROOT%\\apps\\node;%KIT_ROOT%\\apps\\git\\cmd;%KIT_ROOT%\\apps\\git\\bin;%KIT_ROOT%\\apps\\git\\mingw64\\bin;%PATH%\"\r\n\
          cd /d \"{workspace}\"\r\n\
-         \"%KIT_ROOT%\\{exe_rel}\" {args}\r\n\
+         {run_line}\
          endlocal\r\n",
+        temp_lines = temp_lines,
         workspace = workspace_str,
-        exe_rel = exe_rel_to_root,
-        args = args
+        run_line = run_line
     );
 
     // Write batch file atomically. fs::rename on Windows uses
@@ -693,7 +740,7 @@ fn spawn_terminal_command(
     let log_name = format!("{}_{}.log", action_log_prefix(purpose), tool.id);
     let log_path = app.path("logs").join(log_name);
     let command_line = format!("\"{}\" {}", exe_str, args).trim().to_string();
-    let launch_details = format!(
+    let launch_details_base = format!(
         "工具: {tool_name}\r\n\
          动作: {purpose}\r\n\
          工作目录: {workspace}\r\n\
@@ -713,6 +760,11 @@ fn spawn_terminal_command(
         log_path = display_path(&log_path),
         bat_content = bat_content
     );
+    let launch_details = if cache_note.is_empty() {
+        launch_details_base
+    } else {
+        format!("{}{}", cache_note, launch_details_base)
+    };
     fs::write(&log_path, &launch_details)?;
 
     let bat_path_str = display_path(&bat_path);
@@ -758,11 +810,30 @@ fn install_tool(
     }
     save_state(app, &state)?;
 
-    match tool.install.install_type {
+    let result = match tool.install.install_type {
         InstallType::Npm => install_npm_tool(app, settings, tool, timeout),
         InstallType::Archive => install_archive_tool(app, manifest, settings, tool),
         InstallType::PowershellScript => install_powershell_script_tool(app, tool),
+    }?;
+
+    // npm installations validate their dynamically-resolved entry point in
+    // install_npm_tool. Archive and script installers use manifest-defined
+    // entry points, so verify those before exposing success to the UI.
+    if !matches!(tool.install.install_type, InstallType::Npm) && result.success {
+        if let Err(error) = verify_installed_tool(app, tool) {
+            let detail = error.to_string();
+            persist_action_state(app, tool, false, None, &detail)?;
+            return Ok(ToolCommandResult {
+                tool_id: tool.id.clone(),
+                action: result.action,
+                success: false,
+                message: format!("{} 安装后验证失败", tool.name),
+                output: format!("{}\n{}", result.output, detail),
+            });
+        }
     }
+
+    Ok(result)
 }
 
 fn install_npm_tool(
@@ -781,9 +852,19 @@ fn install_npm_tool(
     // a Chinese message and the staging dir is already cleaned up.
     let staging = install_npm_tool_to_staging(app, settings, tool, timeout)?;
 
+    // Resolve the actual executable from the package's npm `bin` metadata.
+    // A package name is not necessarily a CLI command name: opencode-ai, for
+    // example, exposes `opencode`. Validate it while the tree is still on the
+    // local SSD so an invalid package never incurs a slow USB deployment.
+    let resolved_tool = resolve_npm_tool_definition(&staging, tool)?;
+    verify_tool_at_root(app, &resolved_tool, &staging, timeout)?;
+
     // Move the finished tree onto the portable drive, with rollback. On
     // failure the previous install is restored and we surface an error.
-    if let Err(error) = swap_npm_install_into_place(app, tool, staging) {
+    // Cross-device deploys leave `staging` in place so Bun-crash recovery can
+    // promote it into a host SSD run-cache without re-reading the slow USB.
+    if let Err(error) = swap_npm_install_into_place(app, tool, &staging) {
+        let _ = remove_dir_all_retry(&staging);
         // Preserve prior error semantics: persist a failure state and return
         // a ToolCommandResult so the UI shows the message.
         persist_action_state(
@@ -803,54 +884,153 @@ fn install_npm_tool(
     }
 
     let mut combined = String::new();
-    if package_name == "freebuff" {
+    if package_name == "freebuff" || package_name.starts_with("freebuff@") {
         if let Some(patch_note) = patch_freebuff_index(app, tool)? {
             combined.push_str(&patch_note);
         }
     }
 
-    // Pre-run warmup: Execute the tool's version command to trigger any internal 
-    // binary downloads (e.g. freebuff downloading its 49.6MB core).
-    if !tool.version_command.is_empty() {
-        let exe = resolve_tool_relative(app, tool, &tool.version_command[0]);
-        if exe.exists() {
-            let mut warmup = std::process::Command::new(&exe);
-            warmup.args(&tool.version_command[1..]);
-            warmup.current_dir(app.path(&tool.base_path));
-            apply_portable_env(app, &mut warmup);
-            let node_root = app.path("apps/node");
-            prepend_path(&mut warmup, &node_root);
-            
-            // Allow a generous timeout since this might download a large binary
-            match run_command_with_timeout(warmup, std::time::Duration::from_secs(900)) {
-                Some(output) => {
-                    if !combined.is_empty() {
-                        combined.push_str("; ");
-                    }
-                    if output.status.success() {
-                        combined.push_str("pre-run warmup complete");
-                    } else {
-                        let out_str = command_output(&output);
-                        combined.push_str(&format!("pre-run warmup failed (可能网络不稳定，安装后请重试): {}", out_str));
+    // The final probe is deliberately required rather than a best-effort
+    // warmup. It prevents a copied-but-unlaunchable install from becoming a
+    // green "installed" notification.
+    //
+    // OpenCode ships as a Bun standalone binary. Bun currently panics with
+    // "sentinel mismatch" when the .exe lives on some portable/USB volumes,
+    // even though the same tree runs fine from a local SSD (staging already
+    // passed). In that case keep the portable copy for transport, promote the
+    // leftover local staging tree into a host-side run-cache, and launch from
+    // there.
+    let mut local_run_note = None;
+    if let Err(error) = verify_installed_tool(app, &resolved_tool) {
+        let mut detail = error.to_string();
+        let staging_still_present = staging.exists();
+        if looks_like_bun_portable_crash(&detail) {
+            match promote_local_run_cache(
+                app,
+                &resolved_tool,
+                staging_still_present.then_some(staging.as_path()),
+            ) {
+                Ok(cache_root) => {
+                    match verify_tool_at_root(
+                        app,
+                        &resolved_tool,
+                        &cache_root,
+                        POST_DEPLOY_VERIFY_TIMEOUT,
+                    ) {
+                        Ok(_) => {
+                            register_local_run_tool(app, &resolved_tool)?;
+                            local_run_note = Some(format!(
+                                "{} 在便携盘上无法直接运行（Bun 崩溃），已启用本机 SSD 运行缓存：{}",
+                                resolved_tool.name,
+                                display_path(&cache_root)
+                            ));
+                        }
+                        Err(cache_error) => {
+                            detail.push_str(&format!("\n本机运行缓存验证也失败：{}", cache_error));
+                        }
                     }
                 }
-                None => {
-                    if !combined.is_empty() {
-                        combined.push_str("; ");
-                    }
-                    combined.push_str("pre-run warmup timed out after 15 minutes");
+                Err(cache_error) => {
+                    detail.push_str(&format!("\n建立本机运行缓存失败：{}", cache_error));
                 }
             }
         }
+
+        if local_run_note.is_none() {
+            // Last resort: if staging still exists and this is a Bun portable
+            // crash, try a direct copy to the host cache rather than failing.
+            if staging.exists() && looks_like_bun_portable_crash(&detail) {
+                let cache = host_run_cache_dir(&resolved_tool.id);
+                if cache.exists() {
+                    let _ = remove_dir_all_retry(&cache);
+                }
+                if !cache.exists() {
+                    if let Some(parent) = cache.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                }
+                // Cache was removed (or never existed) — rename or copy staging
+                let direct_ok = fs::rename(&staging, &cache).is_ok()
+                    || (copy_dir_all(&staging, &cache).is_ok()
+                        && remove_dir_all_retry(&staging).is_ok());
+                if direct_ok
+                    && verify_tool_at_root(app, &resolved_tool, &cache, POST_DEPLOY_VERIFY_TIMEOUT)
+                        .is_ok()
+                {
+                    let _ = write_run_cache_stamp(
+                        &cache,
+                        &portable_npm_package_version_from_path(&cache, &resolved_tool)
+                            .unwrap_or_else(|| "unknown".into()),
+                    );
+                    let _ = register_local_run_tool(app, &resolved_tool);
+                    local_run_note = Some(format!(
+                        "{} 在便携盘上无法直接运行（Bun 崩溃），已启用本机 SSD 运行缓存（紧急模式）：{}",
+                        resolved_tool.name,
+                        display_path(&cache)
+                    ));
+                }
+            }
+        }
+
+        if local_run_note.is_none() {
+            if staging.exists() {
+                let _ = remove_dir_all_retry(&staging);
+            }
+            // Give antivirus / crashed children a moment to release handles.
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            // Best-effort rollback: ignore errors from file locks (the crashed
+            // Bun process may still hold handles); the new install remains on
+            // the portable drive and is functionally valid for transport.
+            if let Err(rollback_error) = rollback_npm_install(app, tool) {
+                detail.push_str(&format!("\n注意：回滚旧版本失败（文件可能被其他进程锁定），新版保留在 {}，不影响缓存运行。",
+                    display_path(&app.path(&tool.base_path))));
+                let _ = rollback_error;
+            }
+            unregister_local_run_tool(app, &tool.id);
+            persist_action_state(app, &resolved_tool, false, Some(package_name), &detail)?;
+            return Ok(ToolCommandResult {
+                tool_id: resolved_tool.id.clone(),
+                action: "install".to_string(),
+                success: false,
+                message: format!("{} 安装后验证失败", resolved_tool.name),
+                output: detail,
+            });
+        }
+    } else {
+        // Native portable launch works — drop any prior host-only run cache.
+        unregister_local_run_tool(app, &tool.id);
     }
 
-    persist_action_state(app, tool, true, Some(package_name.clone()), &combined)?;
+    if staging.exists() {
+        let _ = remove_dir_all_retry(&staging);
+    }
+
+    if let Some(note) = local_run_note {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(&note);
+    }
+
+    commit_npm_install(app, tool)?;
+    persist_custom_tool_definition(app, &resolved_tool)?;
+    persist_action_state(
+        app,
+        &resolved_tool,
+        true,
+        Some(package_name.clone()),
+        &combined,
+    )?;
 
     Ok(ToolCommandResult {
-        tool_id: tool.id.clone(),
+        tool_id: resolved_tool.id.clone(),
         action: "install".to_string(),
         success: true,
-        message: format!("{} 已安装", tool.name),
+        message: if combined.contains("本机 SSD 运行缓存") {
+            format!("{} 已安装（本机运行缓存模式）", resolved_tool.name)
+        } else {
+            format!("{} 已安装并验证可运行", resolved_tool.name)
+        },
         output: combined,
     })
 }
@@ -960,16 +1140,211 @@ fn install_npm_tool_to_staging(
     Ok(staging)
 }
 
+/// Read an npm package's declared `bin` field instead of inferring a command
+/// from its package name. The two names are frequently different.
+fn resolve_npm_tool_definition(
+    staging: &Path,
+    tool: &ToolDefinition,
+) -> Result<ToolDefinition, AppError> {
+    let package_spec = tool
+        .package_name
+        .as_deref()
+        .ok_or_else(|| AppError::Message(format!("{} 未配置 npm 包", tool.name)))?;
+    let package_name = npm_package_name(package_spec)?;
+    let package_json = staging
+        .join("node_modules")
+        .join(&package_name)
+        .join("package.json");
+    let raw = fs::read_to_string(&package_json).map_err(|error| {
+        AppError::Message(format!(
+            "{} 安装后未找到 npm 包元数据 {}: {}",
+            tool.name,
+            display_path(&package_json),
+            error
+        ))
+    })?;
+    let metadata: serde_json::Value = serde_json::from_str(&raw)?;
+    let preferred = tool
+        .host_version_command
+        .first()
+        .map(String::as_str)
+        .filter(|value| !value.trim().is_empty());
+    let bin_name = npm_bin_name(metadata.get("bin"), &package_name, preferred)?;
+    validate_npm_bin_name(&bin_name)?;
+
+    let bin_path = format!("node_modules/.bin/{}.cmd", bin_name);
+    let staging_entry = staging.join(bin_path.replace('/', "\\"));
+    if !staging_entry.is_file() {
+        return Err(AppError::Message(format!(
+            "{} 安装后未生成声明的启动入口：{}",
+            tool.name,
+            display_path(&staging_entry)
+        )));
+    }
+
+    let mut resolved = tool.clone();
+    resolved.version_command = vec![bin_path.clone(), "--version".to_string()];
+    resolved.host_version_command = vec![bin_name.clone(), "--version".to_string()];
+    resolved.bin_paths = vec![bin_path.clone()];
+    resolved.run_command = vec![bin_path.clone()];
+    resolved.login_command = vec![bin_path];
+    Ok(resolved)
+}
+
+fn npm_package_name(spec: &str) -> Result<String, AppError> {
+    let spec = spec.trim();
+    if spec.is_empty() || spec.starts_with("npm:") || spec.contains('/') && !spec.starts_with('@') {
+        return Err(AppError::Message(format!("不支持的 npm 包标识：{}", spec)));
+    }
+    if let Some(rest) = spec.strip_prefix('@') {
+        let slash = rest
+            .find('/')
+            .ok_or_else(|| AppError::Message(format!("无效的 scoped npm 包标识：{}", spec)))?;
+        let after_name = &rest[slash + 1..];
+        let name_end = after_name.find('@').unwrap_or(after_name.len());
+        return Ok(format!("@{}/{}", &rest[..slash], &after_name[..name_end]));
+    }
+    Ok(spec.split('@').next().unwrap_or_default().to_string())
+}
+
+fn npm_bin_name(
+    bin: Option<&serde_json::Value>,
+    package_name: &str,
+    preferred: Option<&str>,
+) -> Result<String, AppError> {
+    let package_tail = package_name
+        .rsplit('/')
+        .next()
+        .unwrap_or(package_name)
+        .to_string();
+    match bin {
+        Some(serde_json::Value::String(_)) => Ok(package_tail),
+        Some(serde_json::Value::Object(entries)) => {
+            if let Some(preferred) = preferred.filter(|name| entries.contains_key(*name)) {
+                return Ok(preferred.to_string());
+            }
+            if entries.len() == 1 {
+                return entries
+                    .keys()
+                    .next()
+                    .cloned()
+                    .ok_or_else(|| AppError::Message("npm bin 为空".to_string()));
+            }
+            if entries.contains_key(&package_tail) {
+                return Ok(package_tail);
+            }
+            let choices = entries.keys().cloned().collect::<Vec<_>>().join(", ");
+            Err(AppError::Message(format!(
+                "npm 包声明了多个可执行入口（{}），请在工具配方中明确选择入口",
+                choices
+            )))
+        }
+        _ => Err(AppError::Message(
+            "npm 包未声明可执行入口 bin，不能作为 AI CLI 安装".to_string(),
+        )),
+    }
+}
+
+fn validate_npm_bin_name(value: &str) -> Result<(), AppError> {
+    if value.is_empty()
+        || value.contains(['/', '\\', ':'])
+        || value.contains("..")
+        || value.chars().any(char::is_control)
+    {
+        return Err(AppError::Message(format!(
+            "npm 可执行入口不安全：{}",
+            value
+        )));
+    }
+    Ok(())
+}
+
+fn verify_tool_at_root(
+    app: &AppState,
+    tool: &ToolDefinition,
+    root: &Path,
+    timeout: std::time::Duration,
+) -> Result<String, AppError> {
+    let command = tool
+        .version_command
+        .first()
+        .ok_or_else(|| AppError::Message(format!("{} 未配置安装后验证命令", tool.name)))?;
+    let executable = root.join(command.replace('/', "\\"));
+    if !executable.is_file() {
+        return Err(AppError::Message(format!(
+            "{} 安装后未找到启动入口：{}",
+            tool.name,
+            display_path(&executable)
+        )));
+    }
+
+    let mut probe = Command::new(&executable);
+    probe.args(tool.version_command.iter().skip(1));
+    probe.current_dir(root);
+    apply_portable_env(app, &mut probe);
+    // When probing a host SSD run-cache (outside the kit root), keep TEMP on
+    // the host drive — Bun standalones are sensitive to slow/removable temp.
+    if !root.starts_with(&app.root) {
+        let host_temp = display_path(&env::temp_dir());
+        probe.env("TEMP", &host_temp).env("TMP", &host_temp);
+    }
+    prepend_portable_paths(app, &mut probe);
+    let output = run_command_with_timeout(probe, timeout)
+        .ok_or_else(|| AppError::Message(format!("{} 安装后验证超时", tool.name)))?;
+    if !output.status.success() {
+        return Err(AppError::Message(format!(
+            "{} 安装后验证命令失败：{}",
+            tool.name,
+            command_output(&output)
+        )));
+    }
+    Ok(command_output(&output))
+}
+
+fn verify_installed_tool(app: &AppState, tool: &ToolDefinition) -> Result<String, AppError> {
+    verify_tool_at_root(
+        app,
+        tool,
+        &app.path(&tool.base_path),
+        POST_DEPLOY_VERIFY_TIMEOUT,
+    )
+}
+
+fn persist_custom_tool_definition(app: &AppState, tool: &ToolDefinition) -> Result<(), AppError> {
+    if !tool.id.starts_with("custom-") {
+        return Ok(());
+    }
+    let custom_path = app.path(CUSTOM_TOOLS_PATH);
+    if !custom_path.exists() {
+        return Ok(());
+    }
+    let raw = fs::read_to_string(&custom_path)?;
+    let mut custom: CustomToolsFile = serde_json::from_str(&raw)?;
+    let Some(saved) = custom.tools.iter_mut().find(|saved| saved.id == tool.id) else {
+        return Ok(());
+    };
+    *saved = tool.clone();
+    let temp_path = app.path("config/custom-tools.json.tmp");
+    fs::write(&temp_path, serde_json::to_string_pretty(&custom)?)?;
+    fs::rename(temp_path, custom_path)?;
+    Ok(())
+}
+
 /// Move a freshly-installed staging tree into the tool's final base path on
 /// the portable drive, with rollback to the previous install on failure.
 ///
 /// `staging` must contain the new `node_modules` (+ package.json). The previous
 /// install, if any, is preserved under <tool_id>-backup until the new tree is
 /// confirmed in place; it is removed on success and restored on failure.
+///
+/// On same-volume rename success, `staging` is consumed (now lives at the
+/// destination). On cross-device copy success, `staging` is intentionally
+/// left intact so the caller can promote it into a host SSD run-cache when
+/// the portable copy cannot execute (Bun sentinel crash on USB).
 fn swap_npm_install_into_place(
     app: &AppState,
     tool: &ToolDefinition,
-    staging: PathBuf,
+    staging: &Path,
 ) -> Result<(), AppError> {
     let destination = app.path(&tool.base_path);
     let backup = app.path(&format!("cache/extract/{}-backup", tool.id));
@@ -981,7 +1356,7 @@ fn swap_npm_install_into_place(
 
     // Remove any stale backup from a prior run.
     if backup.exists() {
-        let _ = fs::remove_dir_all(&backup);
+        let _ = remove_dir_all_retry(&backup);
     }
 
     // Preserve current install as rollback target. Rename (not copy) so this
@@ -991,23 +1366,20 @@ fn swap_npm_install_into_place(
         fs::rename(&destination, &backup)?;
     }
 
-    if let Err(error) = fs::rename(&staging, &destination) {
+    if let Err(error) = fs::rename(staging, &destination) {
         // Cross-device rename (os error 17): staging is on local SSD but
         // destination is on the portable USB drive. Fall back to recursive
-        // copy + delete instead of failing the entire install.
+        // copy instead of failing the entire install. Leave staging in place
+        // for optional host run-cache promotion.
         if error.kind() == io::ErrorKind::CrossesDevices {
-            // Restore destination so robocopy can use it as a baseline for differential sync
-            if had_existing && backup.exists() {
-                let _ = fs::rename(&backup, &destination);
-            }
-
             #[cfg(target_os = "windows")]
             {
                 let status = Command::new("robocopy")
-                    .arg(display_path(&staging))
+                    .arg(display_path(staging))
                     .arg(display_path(&destination))
                     .arg("/MIR")
-                    .arg("/MT:32")
+                    .arg("/MT:4")
+                    .arg("/J")
                     .arg("/NDL")
                     .arg("/NFL")
                     .arg("/NJH")
@@ -1017,35 +1389,26 @@ fn swap_npm_install_into_place(
                 if let Ok(st) = status {
                     let code = st.code().unwrap_or(8);
                     if code < 8 {
-                        let _ = fs::remove_dir_all(&staging);
-                        if backup.exists() {
-                            let _ = fs::remove_dir_all(&backup);
-                        }
                         return Ok(());
                     }
                 }
             }
 
-            // Fallback: if robocopy failed or not on Windows, we need destination to be empty
-            // for copy_dir_all. We move it back to backup.
-            if had_existing && destination.exists() {
-                let _ = fs::rename(&destination, &backup);
+            // A failed robocopy may leave a partial destination. The previous
+            // install remains isolated in backup until the final probe passes.
+            if destination.exists() {
+                let _ = remove_dir_all_retry(&destination);
             }
 
-            match copy_dir_all(&staging, &destination) {
+            match copy_dir_all(staging, &destination) {
                 Ok(()) => {
-                    let _ = fs::remove_dir_all(&staging);
-                    if backup.exists() {
-                        let _ = fs::remove_dir_all(&backup);
-                    }
                     return Ok(());
                 }
                 Err(copy_err) => {
-                    let _ = fs::remove_dir_all(&destination);
+                    let _ = remove_dir_all_retry(&destination);
                     if had_existing && backup.exists() {
                         let _ = fs::rename(&backup, &destination);
                     }
-                    let _ = fs::remove_dir_all(&staging);
                     return Err(copy_err);
                 }
             }
@@ -1055,16 +1418,266 @@ fn swap_npm_install_into_place(
         if had_existing && backup.exists() && !destination.exists() {
             let _ = fs::rename(&backup, &destination);
         }
-        // Clean up the staging dir we still own.
-        let _ = fs::remove_dir_all(&staging);
         return Err(AppError::Io(error));
     }
 
-    // New tree is in place. Drop the backup.
+    Ok(())
+}
+
+fn commit_npm_install(app: &AppState, tool: &ToolDefinition) -> Result<(), AppError> {
+    let backup = app.path(&format!("cache/extract/{}-backup", tool.id));
     if backup.exists() {
-        let _ = fs::remove_dir_all(&backup);
+        remove_dir_all_retry(&backup)?;
     }
     Ok(())
+}
+
+fn rollback_npm_install(app: &AppState, tool: &ToolDefinition) -> Result<(), AppError> {
+    let destination = app.path(&tool.base_path);
+    let backup = app.path(&format!("cache/extract/{}-backup", tool.id));
+    if destination.exists() {
+        // Use retry to handle file locks from crashed child processes.
+        // Failure here is non-fatal — the caller may still recover via
+        // a host run-cache even when the portable tree is locked.
+        let _ = remove_dir_all_retry(&destination);
+    }
+    if backup.exists() {
+        if destination.exists() {
+            let _ = remove_dir_all_retry(&destination);
+        }
+        if !destination.exists() {
+            fs::rename(&backup, &destination)?;
+        }
+    }
+    Ok(())
+}
+
+/// Retry directory deletion when Windows reports ERROR_SHARING_VIOLATION
+/// (os error 32) — common after a just-crashed Bun process still holds handles.
+fn remove_dir_all_retry(path: &Path) -> Result<(), AppError> {
+    const ATTEMPTS: u32 = 10;
+    let mut last_error = None;
+    for attempt in 0..ATTEMPTS {
+        match fs::remove_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(_) if !path.exists() => return Ok(()),
+            Err(error) => {
+                let sharing = error.raw_os_error() == Some(32)
+                    || error.kind() == io::ErrorKind::PermissionDenied;
+                last_error = Some(error);
+                if !sharing || attempt + 1 == ATTEMPTS {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150 * (attempt as u64 + 1)));
+            }
+        }
+    }
+    Err(AppError::Io(last_error.unwrap_or_else(|| {
+        io::Error::other("remove_dir_all_retry failed")
+    })))
+}
+
+fn looks_like_bun_portable_crash(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("sentinel mismatch")
+        || lower.contains("bun has crashed")
+        || lower.contains("not compatible with the version of windows")
+        || (lower.contains("panic(main thread)") && lower.contains("bun"))
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalRunRegistry {
+    #[serde(default)]
+    tools: BTreeMap<String, LocalRunEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalRunEntry {
+    source_version: String,
+}
+
+fn host_run_cache_root() -> PathBuf {
+    let base = env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("TEMP").map(PathBuf::from))
+        .unwrap_or_else(env::temp_dir);
+    base.join("Portable-AI-Dev-Kit").join("run-cache")
+}
+
+fn host_run_cache_dir(tool_id: &str) -> PathBuf {
+    host_run_cache_root().join(tool_id)
+}
+
+fn load_local_run_registry(app: &AppState) -> LocalRunRegistry {
+    let path = app.path(LOCAL_RUN_REGISTRY_PATH);
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_local_run_registry(app: &AppState, registry: &LocalRunRegistry) -> Result<(), AppError> {
+    let path = app.path(LOCAL_RUN_REGISTRY_PATH);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let temp_path = app.path("state/local-run-tools.json.tmp");
+    fs::write(&temp_path, serde_json::to_string_pretty(registry)?)?;
+    fs::rename(temp_path, path)?;
+    Ok(())
+}
+
+fn register_local_run_tool(app: &AppState, tool: &ToolDefinition) -> Result<(), AppError> {
+    let version = portable_npm_package_version(app, tool).unwrap_or_else(|| "unknown".into());
+    let mut registry = load_local_run_registry(app);
+    registry.tools.insert(
+        tool.id.clone(),
+        LocalRunEntry {
+            source_version: version,
+        },
+    );
+    save_local_run_registry(app, &registry)
+}
+
+fn unregister_local_run_tool(app: &AppState, tool_id: &str) {
+    let mut registry = load_local_run_registry(app);
+    if registry.tools.remove(tool_id).is_some() {
+        let _ = save_local_run_registry(app, &registry);
+    }
+    let cache = host_run_cache_dir(tool_id);
+    if cache.exists() {
+        let _ = remove_dir_all_retry(&cache);
+    }
+}
+
+fn is_local_run_tool(app: &AppState, tool_id: &str) -> bool {
+    load_local_run_registry(app).tools.contains_key(tool_id)
+}
+
+fn portable_npm_package_version(app: &AppState, tool: &ToolDefinition) -> Option<String> {
+    let package_spec = tool.package_name.as_ref()?;
+    let package_name = npm_package_name(package_spec).ok()?;
+    let package_json = app
+        .path(&tool.base_path)
+        .join("node_modules")
+        .join(package_name)
+        .join("package.json");
+    let content = fs::read_to_string(package_json).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&content).ok()?;
+    value
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+}
+
+/// Read the npm package version directly from a given path (host cache,
+/// staging dir, etc.) rather than the portable installation tree.
+fn portable_npm_package_version_from_path(root: &Path, tool: &ToolDefinition) -> Option<String> {
+    let package_spec = tool.package_name.as_ref()?;
+    let package_name = npm_package_name(package_spec).ok()?;
+    let package_json = root
+        .join("node_modules")
+        .join(package_name)
+        .join("package.json");
+    let content = fs::read_to_string(package_json).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&content).ok()?;
+    value
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+}
+
+fn write_run_cache_stamp(cache_root: &Path, version: &str) -> Result<(), AppError> {
+    fs::write(cache_root.join(".portable-run-stamp"), version)?;
+    Ok(())
+}
+
+fn read_run_cache_stamp(cache_root: &Path) -> Option<String> {
+    fs::read_to_string(cache_root.join(".portable-run-stamp"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Build (or reuse) a host-local copy of the tool tree used when the portable
+/// volume cannot execute Bun standalones.
+fn promote_local_run_cache(
+    app: &AppState,
+    tool: &ToolDefinition,
+    staging: Option<&Path>,
+) -> Result<PathBuf, AppError> {
+    let cache = host_run_cache_dir(&tool.id);
+    if cache.exists() {
+        remove_dir_all_retry(&cache)?;
+    }
+    if let Some(parent) = cache.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    if let Some(staging) = staging.filter(|path| path.exists()) {
+        match fs::rename(staging, &cache) {
+            Ok(()) => {}
+            Err(_) => {
+                copy_dir_all(staging, &cache)?;
+                let _ = remove_dir_all_retry(staging);
+            }
+        }
+    } else {
+        let portable = app.path(&tool.base_path);
+        if !portable.exists() {
+            return Err(AppError::Message(format!(
+                "无法建立本机运行缓存：便携安装目录不存在（{}）",
+                display_path(&portable)
+            )));
+        }
+        copy_dir_all(&portable, &cache).map_err(|error| {
+            AppError::Message(format!(
+                "无法将 {} 复制到本机 SSD 运行缓存。\n\
+                 可能原因：磁盘空间不足、权限不够、或便携盘已被拔出。\n\
+                 目标路径：{}\n\
+                 技术错误：{}",
+                tool.name,
+                display_path(&cache),
+                error
+            ))
+        })?;
+    }
+
+    let version = portable_npm_package_version(app, tool).unwrap_or_else(|| "unknown".into());
+    write_run_cache_stamp(&cache, &version)?;
+    Ok(cache)
+}
+
+/// Ensure a registered local-run tool has a warm host cache matching the
+/// portable package version. Rehydrates from the portable tree when stale.
+fn ensure_local_run_cache(app: &AppState, tool: &ToolDefinition) -> Result<PathBuf, AppError> {
+    let cache = host_run_cache_dir(&tool.id);
+    let wanted = portable_npm_package_version(app, tool).unwrap_or_else(|| "unknown".into());
+    let entry_ok = tool
+        .bin_paths
+        .first()
+        .map(|rel| cache.join(rel.replace('/', "\\")).is_file())
+        .unwrap_or(false);
+    if cache.exists()
+        && entry_ok
+        && read_run_cache_stamp(&cache).as_deref() == Some(wanted.as_str())
+    {
+        return Ok(cache);
+    }
+    promote_local_run_cache(app, tool, None)
+}
+
+fn resolve_tool_root(app: &AppState, tool: &ToolDefinition) -> PathBuf {
+    if is_local_run_tool(app, &tool.id) {
+        match ensure_local_run_cache(app, tool) {
+            Ok(cache) => cache,
+            Err(_) => app.path(&tool.base_path),
+        }
+    } else {
+        app.path(&tool.base_path)
+    }
 }
 
 fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), AppError> {
@@ -1076,7 +1689,7 @@ fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), AppError> {
         if file_type.is_dir() {
             copy_dir_all(&entry.path(), &target)?;
         } else {
-            fs::copy(&entry.path(), &target)?;
+            fs::copy(entry.path(), &target)?;
         }
     }
     Ok(())
@@ -1108,7 +1721,10 @@ fn validate_portable_npm(app: &AppState) -> Result<String, String> {
 
     // Fast path: read npm version directly from package.json (O(1) I/O)
     let mut npm_version = String::new();
-    let npm_pkg = node_root.join("node_modules").join("npm").join("package.json");
+    let npm_pkg = node_root
+        .join("node_modules")
+        .join("npm")
+        .join("package.json");
     if let Ok(content) = fs::read_to_string(&npm_pkg) {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) {
             if let Some(ver) = v.get("version").and_then(|v| v.as_str()) {
@@ -1121,7 +1737,9 @@ fn validate_portable_npm(app: &AppState) -> Result<String, String> {
     let node_exe = find_existing_path(&node_root, &["node.exe"])
         .ok_or_else(|| "Node 可执行文件未找到".to_string())?;
     let mut command = Command::new(&node_exe);
-    command.arg("--version").current_dir(display_path(&node_root));
+    command
+        .arg("--version")
+        .current_dir(display_path(&node_root));
     apply_portable_env(app, &mut command);
     prepend_path(&mut command, &node_root);
 
@@ -1176,7 +1794,7 @@ fn patch_freebuff_index(app: &AppState, tool: &ToolDefinition) -> Result<Option<
             .find(end_marker)
             .map(|offset| start + offset)
             .ok_or_else(|| AppError::Message("无法定位 freebuff 解压后续代码".to_string()))?;
-            
+
         let replacement = r#"  const ProgressTransform = require('stream').Transform
   const progress = new ProgressTransform({
     transform(chunk, _encoding, callback) {
@@ -1592,8 +2210,9 @@ fn install_powershell_script_tool(
 fn uninstall_tool(app: &AppState, tool: &ToolDefinition) -> Result<ToolCommandResult, AppError> {
     let destination = app.path(&tool.base_path);
     if destination.exists() {
-        fs::remove_dir_all(&destination)?;
+        remove_dir_all_retry(&destination)?;
     }
+    unregister_local_run_tool(app, &tool.id);
 
     let mut state = load_state(app)?;
     state.tools.remove(&tool.id);
@@ -1634,15 +2253,20 @@ fn tool_view(
         }
     }
     let detected_version = if status == ToolStatus::Ready {
-        if force
-            || persisted.installed_version.is_none()
-            || persisted.last_error.is_some()
-        {
+        if force || persisted.installed_version.is_none() || persisted.last_error.is_some() {
             let detected = detect_version(app, tool);
             if detected.is_some() {
                 persisted.installed_version = detected.clone();
+                persisted.last_error = None;
+            } else if force && !tool.version_command.is_empty() {
+                status = ToolStatus::Partial;
+                persisted.installed_version = None;
+                current_error = Some(format!(
+                    "{} 启动入口存在，但版本验证失败或超时：{}",
+                    tool.name,
+                    tool.version_command.join(" ")
+                ));
             }
-            persisted.last_error = None;
             detected.or_else(|| persisted.installed_version.clone())
         } else {
             persisted.installed_version.clone()
@@ -1798,9 +2422,9 @@ fn run_command_with_timeout(
                 if start.elapsed() >= timeout {
                     #[cfg(target_os = "windows")]
                     let _ = std::process::Command::new("taskkill")
-                        .args(&["/F", "/T", "/PID", &child.id().to_string()])
+                        .args(["/F", "/T", "/PID", &child.id().to_string()])
                         .output();
-                    
+
                     let _ = child.kill();
                     let _ = child.wait();
                     break None;
@@ -1810,9 +2434,9 @@ fn run_command_with_timeout(
             Err(_) => {
                 #[cfg(target_os = "windows")]
                 let _ = std::process::Command::new("taskkill")
-                    .args(&["/F", "/T", "/PID", &child.id().to_string()])
+                    .args(["/F", "/T", "/PID", &child.id().to_string()])
                     .output();
-                
+
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
@@ -1859,16 +2483,19 @@ fn read_pipe_capped<R: Read>(pipe: &mut R) -> Vec<u8> {
 
 fn detect_version(app: &AppState, tool: &ToolDefinition) -> Option<String> {
     // Fast path: if this tool has a package_name, try to read its package.json directly
+    // (from the portable tree — that is the source of truth for installed version).
     if let Some(pkg_name) = &tool.package_name {
-        let pkg_json_path = app
-            .path(&tool.base_path)
-            .join("node_modules")
-            .join(pkg_name)
-            .join("package.json");
-        if let Ok(content) = fs::read_to_string(&pkg_json_path) {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) {
-                if let Some(ver) = v.get("version").and_then(|v| v.as_str()) {
-                    return Some(ver.to_string());
+        if let Ok(name) = npm_package_name(pkg_name) {
+            let pkg_json_path = app
+                .path(&tool.base_path)
+                .join("node_modules")
+                .join(name)
+                .join("package.json");
+            if let Ok(content) = fs::read_to_string(&pkg_json_path) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) {
+                    if let Some(ver) = v.get("version").and_then(|v| v.as_str()) {
+                        return Some(ver.to_string());
+                    }
                 }
             }
         }
@@ -1877,7 +2504,8 @@ fn detect_version(app: &AppState, tool: &ToolDefinition) -> Option<String> {
     if tool.version_command.is_empty() {
         return None;
     }
-    let exe = resolve_tool_relative(app, tool, &tool.version_command[0]);
+    let tool_root = resolve_tool_root(app, tool);
+    let exe = tool_root.join(tool.version_command[0].replace('/', "\\"));
     if !exe.exists() {
         return None;
     }
@@ -1885,8 +2513,13 @@ fn detect_version(app: &AppState, tool: &ToolDefinition) -> Option<String> {
     for arg in tool.version_command.iter().skip(1) {
         command.arg(arg);
     }
-    command.current_dir(app.path(&tool.base_path));
+    command.current_dir(&tool_root);
     apply_portable_env(app, &mut command);
+    // Bun standalones are happier with TEMP on the host SSD.
+    if is_local_run_tool(app, &tool.id) {
+        let host_temp = display_path(&env::temp_dir());
+        command.env("TEMP", &host_temp).env("TMP", &host_temp);
+    }
     prepend_portable_paths(app, &mut command);
     run_command_with_timeout(command, std::time::Duration::from_secs(3))
         .and_then(|output| {
@@ -1988,6 +2621,7 @@ pub fn install_marketplace_tool(
     id: String,           // marketplace tool ID (e.g. "claude", "codebuff")
     name: String,         // display name (e.g. "Claude Code", "Codebuff")
     package_name: String, // npm package name
+    timeout_secs: Option<u64>,
 ) -> Result<ToolCommandResult, AppError> {
     let _action_guard = ACTION_LOCK
         .lock()
@@ -1995,6 +2629,7 @@ pub fn install_marketplace_tool(
     bootstrap_kit(app)?;
     let manifest = load_manifest(app)?;
     let settings = load_settings(app)?;
+    let timeout = marketplace_install_timeout(timeout_secs);
 
     let custom_tool_id = format!("custom-{}", id);
 
@@ -2005,7 +2640,7 @@ pub fn install_marketplace_tool(
         .iter()
         .find(|t| t.id == id || t.id == custom_tool_id)
     {
-        return install_tool(app, &manifest, &settings, tool, NPM_INSTALL_TIMEOUT);
+        return install_tool(app, &manifest, &settings, tool, timeout);
     }
 
     // Not in manifest, add as custom tool first, then install
@@ -2024,13 +2659,19 @@ pub fn install_marketplace_tool(
         .iter()
         .find(|t| t.id == custom_tool_id)
     {
-        return install_tool(app, &updated_manifest, &settings, tool, NPM_INSTALL_TIMEOUT);
+        return install_tool(app, &updated_manifest, &settings, tool, timeout);
     }
 
     Err(AppError::Message(format!(
         "添加工具「{}」后无法找到其定义",
         name
     )))
+}
+
+fn marketplace_install_timeout(timeout_secs: Option<u64>) -> std::time::Duration {
+    timeout_secs
+        .map(|seconds| std::time::Duration::from_secs(seconds.clamp(60, 3600)))
+        .unwrap_or(NPM_INSTALL_TIMEOUT)
 }
 
 fn host_executable_path(executable: &str) -> Option<String> {
@@ -2538,7 +3179,7 @@ fn find_existing_path<T: AsRef<str>>(base: &Path, relatives: &[T]) -> Option<Pat
 }
 
 fn resolve_tool_relative(app: &AppState, tool: &ToolDefinition, relative: &str) -> PathBuf {
-    app.path(&tool.base_path).join(relative.replace('/', "\\"))
+    resolve_tool_root(app, tool).join(relative.replace('/', "\\"))
 }
 
 fn normalize_path(path: PathBuf) -> Result<PathBuf, AppError> {
@@ -2969,7 +3610,11 @@ fn download_integrity_checks(manifest: &Manifest) -> Vec<HealthCheck> {
             HealthCheck {
                 id: format!("download-integrity-{}", tool.id),
                 label: format!("{} 下载完整性", tool.name),
-                status: CheckStatus::Ok,
+                status: if has_hash {
+                    CheckStatus::Ok
+                } else {
+                    CheckStatus::Warning
+                },
                 message: if has_hash {
                     "已配置 SHA-256 校验".to_string()
                 } else {
@@ -3571,17 +4216,17 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_reports_ready_tool_when_binary_exists() {
+    fn dashboard_rejects_non_runnable_node_binary() {
         let (_temp, app) = fixture();
         fs::create_dir_all(app.path("apps/node")).unwrap();
-        fs::write(app.path("apps/node/node.exe"), "").unwrap();
+        fs::copy(env::current_exe().unwrap(), app.path("apps/node/node.exe")).unwrap();
         fs::write(
             app.path("apps/node/npm.cmd"),
             "@echo off\r\necho 10.0.0\r\n",
         )
         .unwrap();
         let dashboard = get_dashboard(&app, false).unwrap();
-        assert_eq!(dashboard.tools[0].status, ToolStatus::Ready);
+        assert_eq!(dashboard.tools[0].status, ToolStatus::Partial);
     }
 
     #[test]
@@ -3711,7 +4356,7 @@ async function checkForUpdates(runningProcess, exitListener) {
             },
         );
 
-        let view = tool_view(&app, &tool, &mut state, false).unwrap();
+        let view = tool_view(&app, &tool, &mut state, true).unwrap();
         assert_eq!(view.installed_version.as_deref(), Some("0.0.100"));
         assert_eq!(
             state
@@ -3720,6 +4365,50 @@ async function checkForUpdates(runningProcess, exitListener) {
                 .and_then(|tool| tool.installed_version.as_deref()),
             Some("0.0.100")
         );
+    }
+
+    #[test]
+    fn failed_required_version_probe_marks_tool_partial() {
+        let (_temp, app) = fixture();
+        let tool = ToolDefinition {
+            id: "custom-opencode".to_string(),
+            name: "OpenCode".to_string(),
+            kind: ToolKind::AiCli,
+            required: false,
+            base_path: "tools/custom/custom-opencode".to_string(),
+            package_name: Some("opencode-ai@latest".to_string()),
+            version_command: vec![
+                "node_modules/.bin/opencode.cmd".to_string(),
+                "--version".to_string(),
+            ],
+            host_version_command: vec![],
+            bin_paths: vec!["node_modules/.bin/opencode.cmd".to_string()],
+            run_command: vec!["node_modules/.bin/opencode.cmd".to_string()],
+            login_command: vec![],
+            install: InstallDefinition {
+                install_type: InstallType::Npm,
+                depends_on: vec!["node".to_string()],
+                archive_name: None,
+                installer_type: None,
+                urls: BTreeMap::new(),
+                script_url: None,
+                script_args: vec![],
+                sha256: None,
+            },
+        };
+        let entry = app.path(&tool.base_path).join(&tool.bin_paths[0]);
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        fs::write(&entry, "@echo off\r\nexit /b 1\r\n").unwrap();
+
+        let mut state = ToolStateFile::default();
+        let view = tool_view(&app, &tool, &mut state, true).unwrap();
+
+        assert_eq!(view.status, ToolStatus::Partial);
+        assert!(view
+            .last_error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("版本验证失败"));
     }
 
     #[test]
@@ -3876,6 +4565,23 @@ async function checkForUpdates(runningProcess, exitListener) {
     #[test]
     fn health_warns_when_remote_install_lacks_sha256() {
         let (_temp, app) = fixture();
+        fs::write(
+            app.path(MANIFEST_PATH),
+            r#"{
+              "schemaVersion": 1,
+              "networkModes": {"global": {"npmRegistry": "https://registry.npmjs.org/", "archiveSource": "global"}},
+              "tools": [{
+                "id": "node",
+                "name": "Node.js",
+                "kind": "runtime",
+                "required": true,
+                "basePath": "apps/node",
+                "binPaths": ["node.exe"],
+                "install": {"type": "archive", "archiveName": "node.zip", "installerType": "zip", "urls": {"global": "https://example.invalid/node.zip"}}
+              }]
+            }"#,
+        )
+        .unwrap();
         let dashboard = get_dashboard(&app, false).unwrap();
         let check = dashboard
             .health
@@ -4074,6 +4780,154 @@ async function checkForUpdates(runningProcess, exitListener) {
     }
 
     #[test]
+    fn npm_entrypoint_uses_package_bin_not_package_name() {
+        let (_temp, app) = fixture();
+        let staging = app.path("staging-opencode");
+        let package_dir = staging.join("node_modules/opencode-ai");
+        fs::create_dir_all(staging.join("node_modules/.bin")).unwrap();
+        fs::create_dir_all(&package_dir).unwrap();
+        fs::write(
+            package_dir.join("package.json"),
+            r#"{"name":"opencode-ai","version":"1.17.18","bin":{"opencode":"./bin/opencode.exe"}}"#,
+        )
+        .unwrap();
+        fs::write(staging.join("node_modules/.bin/opencode.cmd"), "@echo off").unwrap();
+
+        let tool = ToolDefinition {
+            id: "custom-opencode-ai".to_string(),
+            name: "opencode-ai".to_string(),
+            kind: ToolKind::AiCli,
+            required: false,
+            base_path: "tools/custom/custom-opencode-ai".to_string(),
+            package_name: Some("opencode-ai@latest".to_string()),
+            version_command: vec![
+                "node_modules/.bin/opencode-ai.cmd".to_string(),
+                "--version".to_string(),
+            ],
+            host_version_command: vec!["opencode-ai".to_string(), "--version".to_string()],
+            bin_paths: vec!["node_modules/.bin/opencode-ai.cmd".to_string()],
+            run_command: vec!["node_modules/.bin/opencode-ai.cmd".to_string()],
+            login_command: vec!["node_modules/.bin/opencode-ai.cmd".to_string()],
+            install: InstallDefinition {
+                install_type: InstallType::Npm,
+                depends_on: vec!["node".to_string()],
+                archive_name: None,
+                installer_type: None,
+                urls: BTreeMap::new(),
+                script_url: None,
+                script_args: vec![],
+                sha256: None,
+            },
+        };
+
+        let resolved = resolve_npm_tool_definition(&staging, &tool).unwrap();
+        assert_eq!(
+            resolved.version_command[0],
+            "node_modules/.bin/opencode.cmd"
+        );
+        assert_eq!(resolved.host_version_command[0], "opencode");
+        assert!(staging.join(&resolved.bin_paths[0]).exists());
+    }
+
+    #[test]
+    fn npm_entrypoint_rejects_ambiguous_package_bins() {
+        let (_temp, app) = fixture();
+        let staging = app.path("staging-ambiguous");
+        let package_dir = staging.join("node_modules/example-tool");
+        fs::create_dir_all(&package_dir).unwrap();
+        fs::write(
+            package_dir.join("package.json"),
+            r#"{"name":"example-tool","bin":{"first":"./first.js","second":"./second.js"}}"#,
+        )
+        .unwrap();
+
+        let tool = ToolDefinition {
+            id: "custom-example".to_string(),
+            name: "example".to_string(),
+            kind: ToolKind::AiCli,
+            required: false,
+            base_path: "tools/custom/custom-example".to_string(),
+            package_name: Some("example-tool".to_string()),
+            version_command: vec![
+                "node_modules/.bin/unknown.cmd".to_string(),
+                "--version".to_string(),
+            ],
+            host_version_command: vec!["unknown".to_string(), "--version".to_string()],
+            bin_paths: vec!["node_modules/.bin/unknown.cmd".to_string()],
+            run_command: vec!["node_modules/.bin/unknown.cmd".to_string()],
+            login_command: vec!["node_modules/.bin/unknown.cmd".to_string()],
+            install: InstallDefinition {
+                install_type: InstallType::Npm,
+                depends_on: vec!["node".to_string()],
+                archive_name: None,
+                installer_type: None,
+                urls: BTreeMap::new(),
+                script_url: None,
+                script_args: vec![],
+                sha256: None,
+            },
+        };
+
+        let error = resolve_npm_tool_definition(&staging, &tool).unwrap_err();
+        assert!(error.to_string().contains("多个可执行入口"));
+    }
+
+    #[test]
+    fn resolved_custom_npm_entrypoint_is_saved_for_future_launches() {
+        let (_temp, app) = fixture();
+        let original = ToolDefinition {
+            id: "custom-opencode-ai".to_string(),
+            name: "opencode-ai".to_string(),
+            kind: ToolKind::AiCli,
+            required: false,
+            base_path: "tools/custom/custom-opencode-ai".to_string(),
+            package_name: Some("opencode-ai@latest".to_string()),
+            version_command: vec![
+                "node_modules/.bin/opencode-ai.cmd".to_string(),
+                "--version".to_string(),
+            ],
+            host_version_command: vec!["opencode-ai".to_string(), "--version".to_string()],
+            bin_paths: vec!["node_modules/.bin/opencode-ai.cmd".to_string()],
+            run_command: vec!["node_modules/.bin/opencode-ai.cmd".to_string()],
+            login_command: vec!["node_modules/.bin/opencode-ai.cmd".to_string()],
+            install: InstallDefinition {
+                install_type: InstallType::Npm,
+                depends_on: vec!["node".to_string()],
+                archive_name: None,
+                installer_type: None,
+                urls: BTreeMap::new(),
+                script_url: None,
+                script_args: vec![],
+                sha256: None,
+            },
+        };
+        fs::write(
+            app.path(CUSTOM_TOOLS_PATH),
+            serde_json::to_string(&CustomToolsFile {
+                tools: vec![original.clone()],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut resolved = original;
+        resolved.version_command[0] = "node_modules/.bin/opencode.cmd".to_string();
+        resolved.host_version_command[0] = "opencode".to_string();
+        resolved.bin_paths[0] = "node_modules/.bin/opencode.cmd".to_string();
+        resolved.run_command[0] = "node_modules/.bin/opencode.cmd".to_string();
+        resolved.login_command[0] = "node_modules/.bin/opencode.cmd".to_string();
+        persist_custom_tool_definition(&app, &resolved).unwrap();
+
+        let saved: CustomToolsFile =
+            serde_json::from_str(&fs::read_to_string(app.path(CUSTOM_TOOLS_PATH)).unwrap())
+                .unwrap();
+        assert_eq!(
+            saved.tools[0].version_command[0],
+            "node_modules/.bin/opencode.cmd"
+        );
+    }
+
+    #[test]
     fn health_reports_marketplace_config_check() {
         let (_temp, app) = fixture();
         fs::write(
@@ -4261,7 +5115,7 @@ async function checkForUpdates(runningProcess, exitListener) {
         let _ = fs::remove_dir_all(&moved_staging);
         fs::rename(&staging, &moved_staging).unwrap();
 
-        let result = swap_npm_install_into_place(&app, &tool, staging.clone());
+        let result = swap_npm_install_into_place(&app, &tool, &staging);
         assert!(result.is_err(), "swap should fail when rename is blocked");
 
         // Rollback restored the original install tree.
@@ -4286,7 +5140,7 @@ async function checkForUpdates(runningProcess, exitListener) {
     }
 
     #[test]
-    fn npm_staging_swap_moves_tree_into_place_and_clears_backup() {
+    fn npm_staging_swap_keeps_backup_until_commit() {
         let (_temp, app) = fixture();
         let tool = ToolDefinition {
             id: "codex".to_string(),
@@ -4324,7 +5178,7 @@ async function checkForUpdates(runningProcess, exitListener) {
         fs::create_dir_all(staging.join("node_modules/.bin")).unwrap();
         fs::write(staging.join("node_modules/.bin").join("codex.cmd"), "new").unwrap();
 
-        swap_npm_install_into_place(&app, &tool, staging).unwrap();
+        swap_npm_install_into_place(&app, &tool, &staging).unwrap();
 
         // New tree is in place at destination.
         let new_bin = destination.join("node_modules/.bin/codex.cmd");
@@ -4338,9 +5192,124 @@ async function checkForUpdates(runningProcess, exitListener) {
 
         let backup = app.path("cache/extract/codex-backup");
         assert!(
-            !backup.exists(),
-            "backup must be removed after a successful swap"
+            backup.exists(),
+            "backup must remain until final probe passes"
         );
+
+        commit_npm_install(&app, &tool).unwrap();
+        assert!(!backup.exists(), "backup must be removed only after commit");
+    }
+
+    #[test]
+    fn npm_post_deploy_probe_failure_restores_previous_install() {
+        let (_temp, app) = fixture();
+        let tool = ToolDefinition {
+            id: "opencode".to_string(),
+            name: "OpenCode".to_string(),
+            kind: ToolKind::AiCli,
+            required: false,
+            base_path: "tools/opencode".to_string(),
+            package_name: Some("opencode-ai@latest".to_string()),
+            version_command: vec![],
+            host_version_command: vec![],
+            bin_paths: vec![],
+            run_command: vec![],
+            login_command: vec![],
+            install: InstallDefinition {
+                install_type: InstallType::Npm,
+                depends_on: vec!["node".to_string()],
+                archive_name: None,
+                installer_type: None,
+                urls: BTreeMap::new(),
+                script_url: None,
+                script_args: vec![],
+                sha256: None,
+            },
+        };
+        let destination = app.path(&tool.base_path);
+        fs::create_dir_all(destination.join("node_modules")).unwrap();
+        fs::write(destination.join("node_modules/marker.txt"), "old").unwrap();
+
+        let staging = env::temp_dir()
+            .join("portable-ai-dev-kit")
+            .join("npm-staging-test-post-probe-rollback");
+        let _ = fs::remove_dir_all(&staging);
+        fs::create_dir_all(staging.join("node_modules")).unwrap();
+        fs::write(staging.join("node_modules/marker.txt"), "new").unwrap();
+
+        swap_npm_install_into_place(&app, &tool, &staging).unwrap();
+        rollback_npm_install(&app, &tool).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(destination.join("node_modules/marker.txt")).unwrap(),
+            "old"
+        );
+        assert!(!app.path("cache/extract/opencode-backup").exists());
+    }
+
+    #[test]
+    fn bun_portable_crash_signature_is_detected() {
+        let sample = r#"panic(main thread): sentinel mismatch: expected 0, found 7
+oh no: Bun has crashed. This indicates a bug in Bun, not your code."#;
+        assert!(looks_like_bun_portable_crash(sample));
+        assert!(looks_like_bun_portable_crash(
+            "This version of F:\\BXAI\\tools\\opencode.exe is not compatible with the version of Windows you're running."
+        ));
+        assert!(!looks_like_bun_portable_crash("npm ERR! code ETARGET"));
+    }
+
+    #[test]
+    fn local_run_registry_round_trips() {
+        let (_temp, app) = fixture();
+        let tool = ToolDefinition {
+            id: "custom-opencode".to_string(),
+            name: "OpenCode".to_string(),
+            kind: ToolKind::AiCli,
+            required: false,
+            base_path: "tools/custom/custom-opencode".to_string(),
+            package_name: Some("opencode-ai@1.2.3".to_string()),
+            version_command: vec![],
+            host_version_command: vec![],
+            bin_paths: vec!["node_modules/.bin/opencode.cmd".to_string()],
+            run_command: vec![],
+            login_command: vec![],
+            install: InstallDefinition {
+                install_type: InstallType::Npm,
+                depends_on: vec![],
+                archive_name: None,
+                installer_type: None,
+                urls: BTreeMap::new(),
+                script_url: None,
+                script_args: vec![],
+                sha256: None,
+            },
+        };
+        let pkg = app
+            .path(&tool.base_path)
+            .join("node_modules/opencode-ai/package.json");
+        fs::create_dir_all(pkg.parent().unwrap()).unwrap();
+        fs::write(&pkg, r#"{"name":"opencode-ai","version":"1.2.3"}"#).unwrap();
+
+        register_local_run_tool(&app, &tool).unwrap();
+        assert!(is_local_run_tool(&app, "custom-opencode"));
+        let registry = load_local_run_registry(&app);
+        assert_eq!(
+            registry
+                .tools
+                .get("custom-opencode")
+                .map(|e| e.source_version.as_str()),
+            Some("1.2.3")
+        );
+        unregister_local_run_tool(&app, "custom-opencode");
+        assert!(!is_local_run_tool(&app, "custom-opencode"));
+    }
+
+    #[test]
+    fn marketplace_install_timeout_uses_requested_value_with_bounds() {
+        assert_eq!(marketplace_install_timeout(Some(30)).as_secs(), 60);
+        assert_eq!(marketplace_install_timeout(Some(900)).as_secs(), 900);
+        assert_eq!(marketplace_install_timeout(Some(7200)).as_secs(), 3600);
+        assert_eq!(marketplace_install_timeout(None), NPM_INSTALL_TIMEOUT);
     }
 
     #[test]

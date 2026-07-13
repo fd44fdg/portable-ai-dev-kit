@@ -17,6 +17,14 @@
       "homepage": "https://deerflow.tech"
     },
     {
+      "id": "opencode",
+      "name": "OpenCode",
+      "description": "OpenCode 官方 AI 编程 CLI；安装包为 opencode-ai，实际启动命令为 opencode",
+      "packageName": "opencode-ai@latest",
+      "category": "AI CLI",
+      "homepage": "https://opencode.ai"
+    },
+    {
       "id": "github-copilot",
       "name": "GitHub Copilot CLI",
       "description": "GitHub官方AI命令行助手，在终端中获取AI驱动的代码建议和解释",

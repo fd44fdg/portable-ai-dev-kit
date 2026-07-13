@@ -218,11 +218,11 @@ async fn install_marketplace_tool(
     id: String,
     name: String,
     package_name: String,
-    _timeout_secs: Option<u64>,
+    timeout_secs: Option<u64>,
 ) -> Result<ToolCommandResult, AppError> {
     tokio::task::spawn_blocking(move || -> Result<ToolCommandResult, AppError> {
         let app = AppState::discover()?;
-        portable::install_marketplace_tool(&app, id, name, package_name)
+        portable::install_marketplace_tool(&app, id, name, package_name, timeout_secs)
     })
     .await
     .map_err(|e| AppError::Message(format!("Task join error: {}", e)))?
