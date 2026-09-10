@@ -103,9 +103,10 @@
   "emptyToolList": "Tool list is empty. Check config/tool-manifest.json",
   "noActiveTool": "Active tool is missing or invalid",
   "installTimeout": "Install timeout (seconds)",
-  "installTimeoutDesc": "Maximum wait time for npm tool install/update",
+  "installTimeoutDesc": "Maximum duration of an installation or update",
   "installTimeoutPlaceholder": "Default 600 (10 minutes)",
   "installElapsed": "Elapsed {{seconds}}s",
   "cancelInstall": "Cancel install",
+  "cancelling": "Cancelling...",
   "createdBy": "Created By Deerflow"
 }

@@ -103,9 +103,10 @@
   "emptyToolList": "工具列表为空，请检查 config/tool-manifest.json 配置文件",
   "noActiveTool": "活动工具无效或缺失",
   "installTimeout": "安装超时（秒）",
-  "installTimeoutDesc": "npm 工具安装/更新的最大等待时间",
+  "installTimeoutDesc": "完整安装或更新操作的最长时间",
   "installTimeoutPlaceholder": "默认 600（10 分钟）",
   "installElapsed": "已用时 {{seconds}} 秒",
   "cancelInstall": "取消安装",
+  "cancelling": "正在取消...",
   "createdBy": "Created By Deerflow"
 }

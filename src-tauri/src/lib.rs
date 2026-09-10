@@ -1,4 +1,7 @@
+mod operations;
 mod portable;
+#[cfg(target_os = "windows")]
+mod process_job;
 
 use portable::{
     bootstrap_kit, check_health, export_diagnostics, get_dashboard, get_marketplace_tools,
@@ -60,16 +63,20 @@ async fn export_diagnostics_report() -> Result<DiagnosticsReport, AppError> {
 async fn install_tool(
     tool_id: String,
     timeout_secs: Option<u64>,
+    operation_id: Option<String>,
 ) -> Result<ToolCommandResult, AppError> {
+    let operation = operations::Operation::register(operation_id)?;
     tokio::task::spawn_blocking(move || -> Result<ToolCommandResult, AppError> {
-        let app = AppState::discover()?;
-        let request = ToolActionRequest::new(tool_id, "install");
-        let request = if let Some(s) = timeout_secs {
-            request.with_timeout(s)
-        } else {
-            request
-        };
-        tool_action(&app, request)
+        operation.run(|| {
+            let app = AppState::discover()?;
+            let request = ToolActionRequest::new(tool_id, "install");
+            let request = if let Some(s) = timeout_secs {
+                request.with_timeout(s)
+            } else {
+                request
+            };
+            tool_action(&app, request)
+        })
     })
     .await
     .map_err(|e| AppError::Message(format!("Task join error: {}", e)))?
@@ -89,16 +96,20 @@ async fn uninstall_tool(tool_id: String) -> Result<ToolCommandResult, AppError> 
 async fn update_tool(
     tool_id: String,
     timeout_secs: Option<u64>,
+    operation_id: Option<String>,
 ) -> Result<ToolCommandResult, AppError> {
+    let operation = operations::Operation::register(operation_id)?;
     tokio::task::spawn_blocking(move || -> Result<ToolCommandResult, AppError> {
-        let app = AppState::discover()?;
-        let request = ToolActionRequest::new(tool_id, "update");
-        let request = if let Some(s) = timeout_secs {
-            request.with_timeout(s)
-        } else {
-            request
-        };
-        tool_action(&app, request)
+        operation.run(|| {
+            let app = AppState::discover()?;
+            let request = ToolActionRequest::new(tool_id, "update");
+            let request = if let Some(s) = timeout_secs {
+                request.with_timeout(s)
+            } else {
+                request
+            };
+            tool_action(&app, request)
+        })
     })
     .await
     .map_err(|e| AppError::Message(format!("Task join error: {}", e)))?
@@ -194,10 +205,18 @@ async fn save_settings(
     network_mode: String,
     workspace_path: String,
     auto_open_workspace: bool,
+    install_timeout: Option<u64>,
 ) -> Result<(), AppError> {
     tokio::task::spawn_blocking(move || -> Result<(), AppError> {
         let app = AppState::discover()?;
-        portable::save_settings(&app, &network_mode, &workspace_path, auto_open_workspace)
+        let timeout = install_timeout.unwrap_or(portable::load_settings(&app)?.install_timeout);
+        portable::save_settings(
+            &app,
+            &network_mode,
+            &workspace_path,
+            auto_open_workspace,
+            timeout,
+        )
     })
     .await
     .map_err(|e| AppError::Message(format!("Task join error: {}", e)))?
@@ -219,13 +238,22 @@ async fn install_marketplace_tool(
     name: String,
     package_name: String,
     timeout_secs: Option<u64>,
+    operation_id: Option<String>,
 ) -> Result<ToolCommandResult, AppError> {
+    let operation = operations::Operation::register(operation_id)?;
     tokio::task::spawn_blocking(move || -> Result<ToolCommandResult, AppError> {
-        let app = AppState::discover()?;
-        portable::install_marketplace_tool(&app, id, name, package_name, timeout_secs)
+        operation.run(|| {
+            let app = AppState::discover()?;
+            portable::install_marketplace_tool(&app, id, name, package_name, timeout_secs)
+        })
     })
     .await
     .map_err(|e| AppError::Message(format!("Task join error: {}", e)))?
+}
+
+#[tauri::command]
+fn cancel_operation(operation_id: String) -> bool {
+    operations::cancel(&operation_id)
 }
 
 pub fn run() {
@@ -242,6 +270,7 @@ pub fn run() {
             install_tool,
             uninstall_tool,
             update_tool,
+            cancel_operation,
             launch_tool,
             login_tool,
             select_workspace_dialog,

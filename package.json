@@ -9,7 +9,9 @@
     "tauri:dev": "tauri dev",
     "build": "node ./node_modules/typescript/bin/tsc && node ./node_modules/vite/bin/vite.js build",
     "tauri:build": "tauri build",
-    "test": "cargo test --manifest-path src-tauri/Cargo.toml"
+    "test": "cargo test --manifest-path src-tauri/Cargo.toml",
+    "test:frontend": "node --test tests/frontend.test.mjs",
+    "verify": "npm run test:frontend && npm run build && cargo fmt --manifest-path src-tauri/Cargo.toml -- --check && cargo test --manifest-path src-tauri/Cargo.toml --locked --lib && cargo clippy --manifest-path src-tauri/Cargo.toml --locked --lib -- -D warnings"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.9.0",

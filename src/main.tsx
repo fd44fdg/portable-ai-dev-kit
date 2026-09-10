@@ -64,6 +64,7 @@ type Dashboard = {
   workspacePath: string;
   networkMode: string;
   autoOpenWorkspace: boolean;
+  installTimeout: number;
   tools: ToolView[];
   health: HealthReport;
 };
@@ -125,7 +126,7 @@ function nowStamp(): string {
 }
 
 const FOCUSABLE_SELECTOR =
-  'a[href], button:not([disabled]), input:not([disabled]):not([type=hidden]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex=-1])';
+  'a[href], button:not([disabled]), input:not([disabled]):not([type=hidden]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 const BOOTSTRAP_TIMEOUT_MS = 300000;
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
@@ -193,7 +194,6 @@ function App() {
   const [dashboard, setDashboard] = useState<Dashboard | null>(null);
   const [activeTool, setActiveTool] = useState<string>('');
   const [busyAction, setBusyAction] = useState<{ toolId: string; action: string } | null>(null);
-  const busyTool = busyAction?.toolId ?? null;
   const [logEntries, setLogEntries] = useState<LogEntry[]>([
     { ts: nowStamp(), text: t('loadingApp') },
   ]);
@@ -254,7 +254,8 @@ function App() {
   // Install elapsed timer
   const [installElapsed, setInstallElapsed] = useState<number>(0);
   const installTimerRef = useRef<number | null>(null);
-  const installAbortRef = useRef<AbortController | null>(null);
+  const installOperationRef = useRef<string | null>(null);
+  const [cancelling, setCancelling] = useState(false);
 
   // Add custom tool modal
   const [showAddModal, setShowAddModal] = useState<boolean>(false);
@@ -278,7 +279,14 @@ function App() {
   const bootstrapStartedRef = useRef(false);
   const runActionInFlightRef = useRef(false);
   useEffect(() => {
-    return () => { isMountedRef.current = false; };
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (installTimerRef.current !== null) {
+        window.clearInterval(installTimerRef.current);
+        installTimerRef.current = null;
+      }
+    };
   }, []);
 
   const load = useCallback(async (keepLog = false, force = false) => {
@@ -307,11 +315,11 @@ function App() {
   }, [load, t, setLog]);
 
   const refresh = useCallback(async () => {
-    if (refreshing || marketplaceBusy !== null || busyAction !== null) return;
+    if (refreshing || runActionInFlightRef.current || marketplaceBusy !== null || busyAction !== null) return;
     setRefreshing(true);
     setLog(t('refreshing'));
     try {
-      await load(true, false);
+      await load(true, true);
       setLog(t('refreshDone'));
     } catch (error) {
       const message = extractErrorMessage(error, t);
@@ -348,10 +356,11 @@ function App() {
     action: 'install_tool' | 'uninstall_tool' | 'update_tool' | 'launch_tool',
     toolId: string,
   ) => {
-    if (runActionInFlightRef.current) return;
+    if (runActionInFlightRef.current || refreshing) return;
     runActionInFlightRef.current = true;
     setBusyAction({ toolId, action });
     setInstallElapsed(0);
+    setCancelling(false);
     setLog(`${actionLabelFn(action)} ${toolId}...`);
 
     // Start elapsed timer only for long-running operations (not launch)
@@ -362,9 +371,8 @@ function App() {
       }, 1000);
     }
 
-    // Create abort controller for cancellation
-    const ac = new AbortController();
-    installAbortRef.current = ac;
+    const operationId = crypto.randomUUID();
+    installOperationRef.current = action === 'install_tool' || action === 'update_tool' ? operationId : null;
 
     try {
       const tool = dashboard?.tools.find((item) => item.id === toolId);
@@ -384,33 +392,20 @@ function App() {
         }
       }
 
-      if (ac.signal.aborted) return;
-
       const timeoutSecs = (action === 'install_tool' || action === 'update_tool')
-        ? settingsValues.installTimeout
+        ? dashboard?.installTimeout ?? 600
         : undefined;
       const args =
         action === 'launch_tool'
           ? { toolId, workspaceDir }
-          : { toolId, timeoutSecs };
+          : { toolId, timeoutSecs, operationId };
       const result = await invoke<ToolCommandResult>(action, args);
+      installOperationRef.current = null;
       if (!isMountedRef.current) return;
       const combined = [result.message, result.output].filter(Boolean).join('\n');
       if (combined) setLog(combined);
 
-      // Clear busy state immediately so the UI is responsive.
-      if (installTimerRef.current !== null) {
-        window.clearInterval(installTimerRef.current);
-        installTimerRef.current = null;
-      }
-      installAbortRef.current = null;
-      runActionInFlightRef.current = false;
-      if (isMountedRef.current) {
-        setBusyAction(null);
-        setInstallElapsed(0);
-      }
-
-      // Refresh dashboard in the background (launch doesn't need it).
+      // Keep ownership until refresh finishes so cleanup cannot affect another operation.
       if (action !== 'launch_tool') {
         try {
           await load(true, true);
@@ -432,14 +427,32 @@ function App() {
         window.clearInterval(installTimerRef.current);
         installTimerRef.current = null;
       }
-      installAbortRef.current = null;
+      installOperationRef.current = null;
       runActionInFlightRef.current = false;
       if (isMountedRef.current) {
         setBusyAction(null);
         setInstallElapsed(0);
+        setCancelling(false);
       }
     }
-  }, [dashboard, load, t, setLog, pushToast, settingsValues.installTimeout]);
+  }, [dashboard, load, t, setLog, pushToast, refreshing]);
+
+  async function cancelInstall() {
+    const operationId = installOperationRef.current;
+    if (!operationId || cancelling) return;
+    setCancelling(true);
+    try {
+      const accepted = await invoke<boolean>('cancel_operation', { operationId });
+      if (isMountedRef.current && installOperationRef.current === operationId && !accepted) {
+        setCancelling(false);
+      }
+    } catch (error) {
+      if (isMountedRef.current && installOperationRef.current === operationId) {
+        setCancelling(false);
+        pushToast(extractErrorMessage(error, t), 'error');
+      }
+    }
+  }
 
   useEffect(() => {
     if (!showAddModal && !showMarketplace && !showSettings) return;
@@ -464,6 +477,7 @@ function App() {
     [marketplaceTools, marketplaceSearch],
   );
   const marketplaceInstalling = marketplaceBusy !== null;
+  const operationBusy = busyAction !== null || marketplaceInstalling || refreshing;
 
   async function openMarketplace() {
     setShowMarketplace(true);
@@ -482,7 +496,11 @@ function App() {
   }
 
   async function handleMarketplaceInstall(tool: MarketplaceTool) {
-    if (marketplaceBusy !== null) return;
+    if (runActionInFlightRef.current || refreshing) return;
+    runActionInFlightRef.current = true;
+    const operationId = crypto.randomUUID();
+    installOperationRef.current = operationId;
+    setCancelling(false);
     setMarketplaceBusy(tool.id);
     setInstallElapsed(0);
     const startTime = Date.now();
@@ -495,8 +513,10 @@ function App() {
         id: tool.id,
         name: tool.name,
         packageName: tool.packageName,
-        timeoutSecs: settingsValues.installTimeout,
+        timeoutSecs: dashboard?.installTimeout ?? 600,
+        operationId,
       });
+      installOperationRef.current = null;
       if (!isMountedRef.current) return;
       const combined = [result.message, result.output].filter(Boolean).join('\n');
       if (combined) setLog(combined);
@@ -516,9 +536,12 @@ function App() {
         window.clearInterval(installTimerRef.current);
         installTimerRef.current = null;
       }
+      installOperationRef.current = null;
+      runActionInFlightRef.current = false;
       if (isMountedRef.current) {
         setMarketplaceBusy(null);
         setInstallElapsed(0);
+        setCancelling(false);
       }
     }
   }
@@ -530,7 +553,7 @@ function App() {
         networkMode: dashboard.networkMode,
         workspacePath: dashboard.workspacePath,
         autoOpenWorkspace: dashboard.autoOpenWorkspace,
-        installTimeout: settingsValues.installTimeout,
+        installTimeout: dashboard.installTimeout,
       });
     }
   }
@@ -543,8 +566,10 @@ function App() {
         networkMode: settingsValues.networkMode,
         workspacePath: settingsValues.workspacePath,
         autoOpenWorkspace: settingsValues.autoOpenWorkspace,
+        installTimeout: settingsValues.installTimeout,
       });
       if (!isMountedRef.current) return;
+      setDashboard((current) => current ? { ...current, ...settingsValues } : current);
       setSettingsSaving(false);
       setShowSettings(false);
       setLog(t('settingsSaved'));
@@ -870,7 +895,7 @@ function App() {
             <div className='actions'>
               <button
                 className='primary'
-                disabled={busyTool === active.id}
+                disabled={operationBusy}
                 onClick={() => runAction('install_tool', active.id)}
               >
                 {busyAction?.toolId === active.id && busyAction.action === 'install_tool' ? <Activity className='spin' size={17} /> : <Download size={17} />}
@@ -884,20 +909,21 @@ function App() {
               {busyAction?.toolId === active.id && (busyAction.action === 'install_tool' || busyAction.action === 'update_tool') && (
                 <button
                   className='cancel-install-btn'
-                  onClick={() => installAbortRef.current?.abort()}
+                  onClick={cancelInstall}
+                  disabled={cancelling || installOperationRef.current === null}
                 >
-                  <X size={15} /> {t('cancelInstall')}
+                  <X size={15} /> {t(cancelling ? 'cancelling' : 'cancelInstall')}
                 </button>
               )}
               <button
-                disabled={busyTool === active.id || active.status === 'missing'}
+                disabled={operationBusy || active.status === 'missing'}
                 onClick={() => runAction('update_tool', active.id)}
               >
                 {busyAction?.toolId === active.id && busyAction.action === 'update_tool' ? <Activity className='spin' size={17} /> : <RefreshCw size={17} />}
                 {busyAction?.toolId === active.id && busyAction.action === 'update_tool' ? t('actionProcessing') : t('actionUpdate')}
               </button>
               <button
-                disabled={busyTool === active.id || active.status === 'missing' || active.kind !== 'ai-cli'}
+                disabled={operationBusy || active.status === 'missing' || active.kind !== 'ai-cli'}
                 onClick={() => runAction('launch_tool', active.id)}
               >
                 {busyAction?.toolId === active.id && busyAction.action === 'launch_tool' ? <Activity className='spin' size={17} /> : <Play size={17} />}
@@ -905,7 +931,7 @@ function App() {
               </button>
               <button
                 className='danger'
-                disabled={busyTool === active.id || active.status === 'missing'}
+                disabled={operationBusy || active.status === 'missing'}
                 onClick={() => runAction('uninstall_tool', active.id)}
               >
                 {busyAction?.toolId === active.id && busyAction.action === 'uninstall_tool' ? <Activity className='spin' size={17} /> : <Trash2 size={17} />}
@@ -914,7 +940,7 @@ function App() {
               {active.id.startsWith('custom-') && (
                 <button
                   className='danger'
-                  disabled={busyTool === active.id}
+                  disabled={operationBusy}
                   onClick={async () => {
                     let confirmed = false;
                     try {
@@ -1286,7 +1312,7 @@ function App() {
                         ) : (
                           <button
                             className='primary'
-                            disabled={marketplaceInstalling}
+                            disabled={operationBusy}
                             onClick={() => handleMarketplaceInstall(tool)}
                           >
                             {marketplaceBusy === tool.id ? (
@@ -1300,6 +1326,15 @@ function App() {
                             ) : (
                               <><Download size={15} /> {t('install')}</>
                             )}
+                          </button>
+                        )}
+                        {marketplaceBusy === tool.id && (
+                          <button
+                            className='cancel-install-btn'
+                            onClick={cancelInstall}
+                            disabled={cancelling || installOperationRef.current === null}
+                          >
+                            <X size={15} /> {t(cancelling ? 'cancelling' : 'cancelInstall')}
                           </button>
                         )}
                       </div>

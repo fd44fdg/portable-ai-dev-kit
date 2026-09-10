@@ -1,3 +1,4 @@
+use crate::operations;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -194,6 +195,12 @@ pub struct Settings {
     pub network_mode: String,
     pub workspace_path: String,
     pub auto_open_workspace: bool,
+    #[serde(default = "default_install_timeout")]
+    pub install_timeout: u64,
+}
+
+fn default_install_timeout() -> u64 {
+    600
 }
 
 impl Default for Settings {
@@ -202,18 +209,19 @@ impl Default for Settings {
             network_mode: "global".to_string(),
             workspace_path: "workspace".to_string(),
             auto_open_workspace: false,
+            install_timeout: default_install_timeout(),
         }
     }
 }
 
-#[derive(Debug, Deserialize, Serialize, Default)]
+#[derive(Debug, Deserialize, Serialize, Default, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolStateFile {
     #[serde(default)]
     pub tools: BTreeMap<String, PersistedToolState>,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone, Default)]
+#[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedToolState {
     pub installed_version: Option<String>,
@@ -233,6 +241,7 @@ pub struct Dashboard {
     pub workspace_path: String,
     pub network_mode: String,
     pub auto_open_workspace: bool,
+    pub install_timeout: u64,
     pub tools: Vec<ToolView>,
     pub health: HealthReport,
 }
@@ -365,7 +374,7 @@ pub fn bootstrap_kit(app: &AppState) -> Result<(), AppError> {
     }
 
     if !app.path(STATE_PATH).exists() {
-        save_state(app, &ToolStateFile::default())?;
+        update_state(app, |_| {})?;
     }
 
     BOOTSTRAPPED_ROOTS
@@ -380,15 +389,15 @@ pub fn get_dashboard(app: &AppState, force: bool) -> Result<Dashboard, AppError>
     bootstrap_kit(app)?;
     let manifest = load_manifest(app)?;
     let settings = load_settings(app)?;
-    let mut state = load_state(app)?;
+    let original = load_state(app)?;
+    let mut state = original.clone();
     let tools = manifest
         .tools
         .iter()
         .map(|tool| tool_view(app, tool, &mut state, force))
         .collect::<Result<Vec<_>, _>>()?;
-    save_state(app, &state)?;
-    let health = check_health_with_state(app, &manifest, &settings, &mut state, false)?;
-    save_state(app, &state)?;
+    let health = check_health_with_tools(app, &manifest, &settings, &tools, force)?;
+    save_probe_state(app, &original, &state)?;
 
     Ok(Dashboard {
         root: display_path(&app.root),
@@ -396,18 +405,14 @@ pub fn get_dashboard(app: &AppState, force: bool) -> Result<Dashboard, AppError>
         workspace_path: settings.workspace_path,
         network_mode: settings.network_mode,
         auto_open_workspace: settings.auto_open_workspace,
+        install_timeout: settings.install_timeout,
         tools,
         health,
     })
 }
 
 pub fn check_health(app: &AppState) -> Result<HealthReport, AppError> {
-    let manifest = load_manifest(app)?;
-    let settings = load_settings(app)?;
-    let mut state = load_state(app)?;
-    let report = check_health_with_state(app, &manifest, &settings, &mut state, false)?;
-    save_state(app, &state)?;
-    Ok(report)
+    Ok(get_dashboard(app, true)?.health)
 }
 
 pub fn export_diagnostics(app: &AppState) -> Result<DiagnosticsReport, AppError> {
@@ -428,11 +433,11 @@ pub fn export_diagnostics(app: &AppState) -> Result<DiagnosticsReport, AppError>
     })
 }
 
-fn check_health_with_state(
+fn check_health_with_tools(
     app: &AppState,
     manifest: &Manifest,
     settings: &Settings,
-    state: &mut ToolStateFile,
+    tools: &[ToolView],
     force: bool,
 ) -> Result<HealthReport, AppError> {
     let mut checks = Vec::new();
@@ -459,7 +464,10 @@ fn check_health_with_state(
         &app.path(&settings.workspace_path),
         false,
     );
-    checks.extend(package_integrity_checks(app));
+    checks.extend(package_integrity_checks(
+        app,
+        tools.iter().find(|tool| tool.id == "node"),
+    ));
 
     // Write-speed probe (only on force refresh, not every load).
     if let Some(speed_check) = probe_write_speed(app, force) {
@@ -501,7 +509,9 @@ fn check_health_with_state(
     checks.extend(download_integrity_checks(manifest));
 
     for tool in &manifest.tools {
-        let view = tool_view(app, tool, state, force)?;
+        let Some(view) = tools.iter().find(|view| view.id == tool.id) else {
+            continue;
+        };
         if tool.required && view.status != ToolStatus::Ready {
             let portability_note = if view.host_available {
                 "；宿主机已检测到，但尚未安装到当前移动盘"
@@ -538,10 +548,9 @@ pub fn tool_action(
     let settings = load_settings(app)?;
     let tool = find_tool(&manifest, &request.tool_id)?;
 
-    let timeout = request
-        .timeout_secs
-        .map(std::time::Duration::from_secs)
-        .unwrap_or(NPM_INSTALL_TIMEOUT);
+    let timeout = marketplace_install_timeout(Some(
+        request.timeout_secs.unwrap_or(settings.install_timeout),
+    ));
     match request.action.as_str() {
         "install" => install_tool(app, &manifest, &settings, tool, timeout),
         "update" => install_tool(app, &manifest, &settings, tool, timeout),
@@ -792,7 +801,10 @@ fn install_tool(
     tool: &ToolDefinition,
     timeout: std::time::Duration,
 ) -> Result<ToolCommandResult, AppError> {
-    let mut state = load_state(app)?;
+    operations::set_timeout(timeout);
+    operations::check()?;
+    let original = load_state(app)?;
+    let mut state = original.clone();
     for dependency in &tool.install.depends_on {
         let dep = find_tool(manifest, dependency)?;
         let dep_view = tool_view(app, dep, &mut state, false)?;
@@ -808,13 +820,21 @@ fn install_tool(
             )));
         }
     }
-    save_state(app, &state)?;
+    save_probe_state(app, &original, &state)?;
 
-    match tool.install.install_type {
+    let result = match tool.install.install_type {
         InstallType::Npm => install_npm_tool(app, settings, tool, timeout),
         InstallType::Archive => install_archive_tool(app, manifest, settings, tool),
         InstallType::PowershellScript => install_powershell_script_tool(app, tool),
+    };
+    if let Err(stopped) = operations::check() {
+        let details = match result {
+            Ok(result) => result.output,
+            Err(error) => error.to_string(),
+        };
+        return Err(AppError::Message(format!("{}\n{}", stopped, details)));
     }
+    result
 }
 
 fn install_npm_tool(
@@ -837,8 +857,16 @@ fn install_npm_tool(
     // A package name is not necessarily a CLI command name: opencode-ai, for
     // example, exposes `opencode`. Validate it while the tree is still on the
     // local SSD so an invalid package never incurs a slow USB deployment.
-    let resolved_tool = resolve_npm_tool_definition(&staging, tool)?;
-    verify_tool_at_root(app, &resolved_tool, &staging, timeout)?;
+    let resolved_tool = match resolve_npm_tool_definition(&staging, tool).and_then(|resolved| {
+        verify_tool_at_root(app, &resolved, &staging, timeout)?;
+        Ok(resolved)
+    }) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            let _ = remove_dir_all_retry(&staging);
+            return Err(error);
+        }
+    };
 
     // Move the finished tree onto the portable drive, with rollback. On
     // failure the previous install is restored and we surface an error.
@@ -892,17 +920,18 @@ fn install_npm_tool(
         // robocopy can report success while a removable drive/antivirus
         // leaves an individual JS file behind. Retry from the verified local
         // staging tree before reporting a broken install.
-        if replace_destination_from_staging(app, &tool, &staging).is_ok() {
+        if replace_destination_from_staging(app, tool, &staging).is_ok() {
             final_probe = verify_installed_tool(app, &resolved_tool);
         }
     }
 
     let mut local_run_note = None;
+    let mut prepared_cache = None;
     if let Err(error) = final_probe {
         let mut detail = error.to_string();
         let staging_still_present = staging.exists();
         if looks_like_portable_binary_crash(&detail) {
-            match promote_local_run_cache(
+            match prepare_local_run_cache(
                 app,
                 &resolved_tool,
                 staging_still_present.then_some(staging.as_path()),
@@ -915,56 +944,21 @@ fn install_npm_tool(
                         POST_DEPLOY_VERIFY_TIMEOUT,
                     ) {
                         Ok(_) => {
-                            register_local_run_tool(app, &resolved_tool)?;
                             local_run_note = Some(format!(
                                 "{} 在便携盘上无法直接运行（Bun 崩溃），已启用本机 SSD 运行缓存：{}",
                                 resolved_tool.name,
-                                display_path(&cache_root)
+                                display_path(&host_run_cache_dir(&tool.id))
                             ));
+                            prepared_cache = Some(cache_root);
                         }
                         Err(cache_error) => {
+                            let _ = remove_dir_all_retry(&cache_root);
                             detail.push_str(&format!("\n本机运行缓存验证也失败：{}", cache_error));
                         }
                     }
                 }
                 Err(cache_error) => {
                     detail.push_str(&format!("\n建立本机运行缓存失败：{}", cache_error));
-                }
-            }
-        }
-
-        if local_run_note.is_none() {
-            // Last resort: if staging still exists and this is a Bun portable
-            // crash, try a direct copy to the host cache rather than failing.
-            if staging.exists() && looks_like_portable_binary_crash(&detail) {
-                let cache = host_run_cache_dir(&resolved_tool.id);
-                if cache.exists() {
-                    let _ = remove_dir_all_retry(&cache);
-                }
-                if !cache.exists() {
-                    if let Some(parent) = cache.parent() {
-                        let _ = fs::create_dir_all(parent);
-                    }
-                }
-                // Cache was removed (or never existed) — rename or copy staging
-                let direct_ok = fs::rename(&staging, &cache).is_ok()
-                    || (copy_dir_all(&staging, &cache).is_ok()
-                        && remove_dir_all_retry(&staging).is_ok());
-                if direct_ok
-                    && verify_tool_at_root(app, &resolved_tool, &cache, POST_DEPLOY_VERIFY_TIMEOUT)
-                        .is_ok()
-                {
-                    let _ = write_run_cache_stamp(
-                        &cache,
-                        &portable_npm_package_version_from_path(&cache, &resolved_tool)
-                            .unwrap_or_else(|| "unknown".into()),
-                    );
-                    let _ = register_local_run_tool(app, &resolved_tool);
-                    local_run_note = Some(format!(
-                        "{} 在便携盘上无法直接运行（Bun 崩溃），已启用本机 SSD 运行缓存（紧急模式）：{}",
-                        resolved_tool.name,
-                        display_path(&cache)
-                    ));
                 }
             }
         }
@@ -978,7 +972,6 @@ fn install_npm_tool(
             if let Err(rollback_error) = rollback_staged_install(app, tool) {
                 detail.push_str(&format!("\n回滚失败：{}", rollback_error));
             }
-            unregister_local_run_tool(app, &tool.id);
             persist_action_state(app, &resolved_tool, false, Some(package_name), &detail)?;
             return Ok(ToolCommandResult {
                 tool_id: resolved_tool.id.clone(),
@@ -988,9 +981,6 @@ fn install_npm_tool(
                 output: detail,
             });
         }
-    } else {
-        // Native portable launch works — drop any prior host-only run cache.
-        unregister_local_run_tool(app, &tool.id);
     }
 
     if staging.exists() {
@@ -1004,7 +994,7 @@ fn install_npm_tool(
         combined.push_str(&note);
     }
 
-    commit_staged_install(app, tool)?;
+    commit_install_with_cache(app, &resolved_tool, prepared_cache.as_deref())?;
     persist_custom_tool_definition(app, &resolved_tool)?;
     persist_action_state(
         app,
@@ -1356,6 +1346,7 @@ fn swap_staged_install_into_place(
     tool: &ToolDefinition,
     staging: &Path,
 ) -> Result<(), AppError> {
+    operations::check()?;
     let destination = app.path(&tool.base_path);
     let backup = app.path(&format!("cache/extract/{}-backup", tool.id));
 
@@ -1389,54 +1380,49 @@ fn swap_staged_install_into_place(
         if error.kind() == io::ErrorKind::CrossesDevices {
             #[cfg(target_os = "windows")]
             {
-                let status = Command::new("robocopy")
-                    .arg(display_path(staging))
-                    .arg(display_path(&destination))
-                    .arg("/MIR")
-                    .arg("/MT:4")
-                    .arg("/J")
-                    .arg("/NDL")
-                    .arg("/NFL")
-                    .arg("/NJH")
-                    .arg("/NJS")
-                    .status();
-
-                if let Ok(st) = status {
-                    let code = st.code().unwrap_or(8);
-                    if code < 8 {
-                        return Ok(());
-                    }
-                }
+                return copy_with_robocopy(staging, &destination)
+                    .map_err(|error| rollback_install_error(app, tool, error));
             }
 
-            // A failed robocopy may leave a partial destination. The previous
-            // install remains isolated in backup until the final probe passes.
-            if destination.exists() {
-                let _ = remove_dir_all_retry(&destination);
-            }
-
-            match copy_dir_all(staging, &destination) {
-                Ok(()) => {
-                    return Ok(());
-                }
-                Err(copy_err) => {
-                    let _ = remove_dir_all_retry(&destination);
-                    if had_existing && backup.exists() {
-                        let _ = fs::rename(&backup, &destination);
-                    }
-                    return Err(copy_err);
-                }
+            #[cfg(not(target_os = "windows"))]
+            {
+                return copy_dir_all(staging, &destination)
+                    .map_err(|error| rollback_install_error(app, tool, error));
             }
         }
 
         // Roll back to the previous install if we can.
-        if had_existing && backup.exists() && !destination.exists() {
-            let _ = fs::rename(&backup, &destination);
-        }
-        return Err(AppError::Io(error));
+        return Err(rollback_install_error(app, tool, AppError::Io(error)));
     }
 
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn copy_with_robocopy(source: &Path, destination: &Path) -> Result<(), AppError> {
+    let mut command = Command::new("robocopy.exe");
+    command.arg(source).arg(destination).args([
+        "/MIR", "/MT:4", "/J", "/R:2", "/W:1", "/NDL", "/NFL", "/NJH", "/NJS",
+    ]);
+    let output = run_command_with_timeout(command, EXPAND_TIMEOUT).ok_or_else(|| {
+        operations::check()
+            .err()
+            .unwrap_or_else(|| AppError::Message("文件部署失败或超时".into()))
+    })?;
+    if output.status.code().unwrap_or(8) >= 8 {
+        return Err(AppError::Message(format!(
+            "文件部署失败：{}",
+            command_output(&output)
+        )));
+    }
+    Ok(())
+}
+
+fn rollback_install_error(app: &AppState, tool: &ToolDefinition, error: AppError) -> AppError {
+    match operations::without_cancellation(|| rollback_staged_install(app, tool)) {
+        Ok(()) => error,
+        Err(rollback) => AppError::Message(format!("{}\n回滚失败：{}", error, rollback)),
+    }
 }
 
 fn replace_destination_from_staging(
@@ -1448,15 +1434,53 @@ fn replace_destination_from_staging(
     if destination.exists() {
         remove_dir_all_retry(&destination)?;
     }
-    copy_dir_all(staging, &destination)
+    #[cfg(target_os = "windows")]
+    {
+        copy_with_robocopy(staging, &destination)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        copy_dir_all(staging, &destination)
+    }
 }
 
 fn commit_staged_install(app: &AppState, tool: &ToolDefinition) -> Result<(), AppError> {
+    if let Err(error) = operations::begin_commit() {
+        return Err(rollback_install_error(app, tool, error));
+    }
     let backup = app.path(&format!("cache/extract/{}-backup", tool.id));
     if backup.exists() {
         remove_dir_all_retry(&backup)?;
     }
     Ok(())
+}
+
+/// Commit the deployment and settle the host run cache in one step. The
+/// portable tree is committed first (that is the only cancellation boundary),
+/// then a prepared cache is registered or a stale one is dropped.
+fn commit_install_with_cache(
+    app: &AppState,
+    tool: &ToolDefinition,
+    prepared_cache: Option<&Path>,
+) -> Result<(), AppError> {
+    commit_staged_install(app, tool)?;
+    match prepared_cache {
+        Some(cache) => {
+            let version = portable_npm_package_version_from_path(cache, tool)
+                .or_else(|| portable_npm_package_version(app, tool))
+                .unwrap_or_else(|| "unknown".into());
+            // The cache already carries a stamp from `prepare_local_run_cache`;
+            // refreshing it stays best-effort so a committed install is never
+            // reported as failed over cache metadata.
+            let _ = write_run_cache_stamp(cache, &version);
+            register_local_run_tool(app, tool)
+        }
+        None => {
+            // The portable tree launches natively — drop any stale host cache.
+            unregister_local_run_tool(app, &tool.id);
+            Ok(())
+        }
+    }
 }
 
 fn rollback_staged_install(app: &AppState, tool: &ToolDefinition) -> Result<(), AppError> {
@@ -1640,7 +1664,7 @@ fn read_run_cache_stamp(cache_root: &Path) -> Option<String> {
 
 /// Build (or reuse) a host-local copy of the tool tree used when the portable
 /// volume cannot execute Bun standalones.
-fn promote_local_run_cache(
+fn prepare_local_run_cache(
     app: &AppState,
     tool: &ToolDefinition,
     staging: Option<&Path>,
@@ -1703,7 +1727,7 @@ fn ensure_local_run_cache(app: &AppState, tool: &ToolDefinition) -> Result<PathB
     {
         return Ok(cache);
     }
-    promote_local_run_cache(app, tool, None)
+    prepare_local_run_cache(app, tool, None)
 }
 
 fn resolve_tool_root(app: &AppState, tool: &ToolDefinition) -> PathBuf {
@@ -1718,6 +1742,7 @@ fn resolve_tool_root(app: &AppState, tool: &ToolDefinition) -> PathBuf {
 }
 
 fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), AppError> {
+    operations::check()?;
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
@@ -2271,12 +2296,17 @@ fn install_powershell_script_tool(
     }
 
     let mut local_run = false;
+    let mut prepared_cache = None;
     if let Err(error) = verify_installed_tool(app, tool) {
         let mut detail = error.to_string();
         if looks_like_portable_binary_crash(&detail) && staging.exists() {
-            match promote_local_run_cache(app, tool, Some(&staging)).and_then(|cache| {
-                verify_tool_at_root(app, tool, &cache, POST_DEPLOY_VERIFY_TIMEOUT)?;
-                register_local_run_tool(app, tool)?;
+            match prepare_local_run_cache(app, tool, Some(&staging)).and_then(|cache| {
+                if let Err(error) =
+                    verify_tool_at_root(app, tool, &cache, POST_DEPLOY_VERIFY_TIMEOUT)
+                {
+                    let _ = remove_dir_all_retry(&cache);
+                    return Err(error);
+                }
                 Ok(cache)
             }) {
                 Ok(cache) => {
@@ -2287,8 +2317,9 @@ fn install_powershell_script_tool(
                     combined.push_str(&format!(
                         "{} 的便携盘副本无法可靠运行，已启用本机 SSD 运行缓存：{}",
                         tool.name,
-                        display_path(&cache)
+                        display_path(&host_run_cache_dir(&tool.id))
                     ));
+                    prepared_cache = Some(cache);
                 }
                 Err(cache_error) => {
                     detail.push_str(&format!("\n本机运行缓存验证也失败：{}", cache_error));
@@ -2316,11 +2347,9 @@ fn install_powershell_script_tool(
                 output: combined,
             });
         }
-    } else {
-        unregister_local_run_tool(app, &tool.id);
     }
 
-    commit_staged_install(app, tool)?;
+    commit_install_with_cache(app, tool, prepared_cache.as_deref())?;
     if staging.exists() {
         let _ = remove_dir_all_retry(&staging);
     }
@@ -2346,9 +2375,9 @@ fn uninstall_tool(app: &AppState, tool: &ToolDefinition) -> Result<ToolCommandRe
     }
     unregister_local_run_tool(app, &tool.id);
 
-    let mut state = load_state(app)?;
-    state.tools.remove(&tool.id);
-    save_state(app, &state)?;
+    update_state(app, |state| {
+        state.tools.remove(&tool.id);
+    })?;
 
     Ok(ToolCommandResult {
         tool_id: tool.id.clone(),
@@ -2508,16 +2537,53 @@ fn incomplete_install_message(tool: &ToolDefinition) -> String {
     }
 }
 
+/// Spawn a command inside a Windows job object so the whole process tree can
+/// still be terminated after the immediate parent has exited. Falling back to
+/// a plain spawn keeps installations working if job creation is unavailable.
+#[cfg(target_os = "windows")]
+fn spawn_in_job(
+    command: &mut Command,
+) -> std::io::Result<(std::process::Child, Option<crate::process_job::ProcessJob>)> {
+    match crate::process_job::ProcessJob::spawn(command) {
+        Ok((child, job)) => Ok((child, Some(job))),
+        Err(_) => Ok((command.spawn()?, None)),
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn spawn_in_job(command: &mut Command) -> std::io::Result<(std::process::Child, Option<()>)> {
+    Ok((command.spawn()?, None))
+}
+
+/// Kill the spawned process and every descendant it created, even when the
+/// immediate parent already exited.
+#[cfg(target_os = "windows")]
+fn terminate_tree(job: &Option<crate::process_job::ProcessJob>, child: &mut std::process::Child) {
+    if let Some(job) = job {
+        let _ = job.terminate();
+        let _ = child.kill();
+        return;
+    }
+    let _ = std::process::Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &child.id().to_string()])
+        .output();
+    let _ = child.kill();
+}
+
+#[cfg(not(target_os = "windows"))]
+fn terminate_tree(_job: &Option<()>, _child: &mut std::process::Child) {}
+
 fn run_command_with_timeout(
     mut command: Command,
     timeout: std::time::Duration,
 ) -> Option<std::process::Output> {
+    operations::check().ok()?;
     use std::sync::{Arc, Mutex as StdMutex};
     use std::thread;
 
     command.stdout(std::process::Stdio::piped());
     command.stderr(std::process::Stdio::piped());
-    let mut child = command.spawn().ok()?;
+    let (mut child, job) = spawn_in_job(&mut command).ok()?;
 
     // Drain stdout/stderr concurrently to avoid the pipe-buffer-full deadlock.
     let stdout_buf: Arc<StdMutex<Vec<u8>>> = Arc::new(StdMutex::new(Vec::new()));
@@ -2552,48 +2618,58 @@ fn run_command_with_timeout(
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
-                if start.elapsed() >= timeout {
-                    #[cfg(target_os = "windows")]
-                    let _ = std::process::Command::new("taskkill")
-                        .args(["/F", "/T", "/PID", &child.id().to_string()])
-                        .output();
-
-                    let _ = child.kill();
+                if start.elapsed() >= timeout || operations::check().is_err() {
+                    terminate_tree(&job, &mut child);
                     let _ = child.wait();
                     break None;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             Err(_) => {
-                #[cfg(target_os = "windows")]
-                let _ = std::process::Command::new("taskkill")
-                    .args(["/F", "/T", "/PID", &child.id().to_string()])
-                    .output();
-
-                let _ = child.kill();
+                terminate_tree(&job, &mut child);
                 let _ = child.wait();
                 break None;
             }
         }
     };
 
-    if status.is_some() {
-        if let Some(handle) = stdout_thread {
-            let _ = handle.join();
+    // A descendant can inherit our pipes and keep them open long after the
+    // parent exits. Drain within the remaining timeout so an inherited handle
+    // can never turn a killed or timed-out command into a success.
+    let status = status?;
+    let deadline = start + timeout;
+    let readers_finished = || {
+        [&stdout_thread, &stderr_thread]
+            .into_iter()
+            .flatten()
+            .all(|handle| handle.is_finished())
+    };
+    while !readers_finished() {
+        if std::time::Instant::now() >= deadline || operations::check().is_err() {
+            terminate_tree(&job, &mut child);
+            break;
         }
-        if let Some(handle) = stderr_thread {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let drained = readers_finished();
+    for handle in [stdout_thread, stderr_thread].into_iter().flatten() {
+        if handle.is_finished() {
             let _ = handle.join();
         }
     }
+    drained.then(|| finish_output(status, &stdout_buf, &stderr_buf))
+}
 
-    let status = status?;
-    let stdout = stdout_buf.lock().map(|g| g.clone()).unwrap_or_default();
-    let stderr = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
-    Some(std::process::Output {
+fn finish_output(
+    status: std::process::ExitStatus,
+    stdout_buf: &std::sync::Mutex<Vec<u8>>,
+    stderr_buf: &std::sync::Mutex<Vec<u8>>,
+) -> std::process::Output {
+    std::process::Output {
         status,
-        stdout,
-        stderr,
-    })
+        stdout: stdout_buf.lock().map(|g| g.clone()).unwrap_or_default(),
+        stderr: stderr_buf.lock().map(|g| g.clone()).unwrap_or_default(),
+    }
 }
 
 fn read_pipe_capped<R: Read>(pipe: &mut R) -> Vec<u8> {
@@ -2762,7 +2838,8 @@ pub fn install_marketplace_tool(
     bootstrap_kit(app)?;
     let manifest = load_manifest(app)?;
     let settings = load_settings(app)?;
-    let timeout = marketplace_install_timeout(timeout_secs);
+    let timeout =
+        marketplace_install_timeout(Some(timeout_secs.unwrap_or(settings.install_timeout)));
 
     let custom_tool_id = format!("custom-{}", id);
 
@@ -3074,6 +3151,7 @@ pub fn load_settings(app: &AppState) -> Result<Settings, AppError> {
     }
     let mut settings: Settings = serde_json::from_str(&fs::read_to_string(path)?)?;
     settings.workspace_path = sanitize_relative_path(&settings.workspace_path, "workspace");
+    settings.install_timeout = settings.install_timeout.clamp(60, 3600);
     Ok(settings)
 }
 
@@ -3082,6 +3160,7 @@ pub fn save_settings(
     network_mode: &str,
     workspace_path: &str,
     auto_open_workspace: bool,
+    install_timeout: u64,
 ) -> Result<(), AppError> {
     let _action_guard = ACTION_LOCK
         .lock()
@@ -3095,6 +3174,7 @@ pub fn save_settings(
         network_mode: network_mode.to_string(),
         workspace_path: settings_path.clone(),
         auto_open_workspace,
+        install_timeout: install_timeout.clamp(60, 3600),
     };
     let path = app.path(SETTINGS_PATH);
     if let Some(parent) = path.parent() {
@@ -3102,7 +3182,9 @@ pub fn save_settings(
     }
     fs::create_dir_all(app.path(&settings_path))?;
     let serialized = serde_json::to_string_pretty(&settings)?;
-    fs::write(&path, serialized)?;
+    let temp = path.with_extension("json.tmp");
+    fs::write(&temp, serialized)?;
+    fs::rename(temp, path)?;
     Ok(())
 }
 
@@ -3140,6 +3222,10 @@ fn load_state(app: &AppState) -> Result<ToolStateFile, AppError> {
     let _guard = STATE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    load_state_unlocked(app)
+}
+
+fn load_state_unlocked(app: &AppState) -> Result<ToolStateFile, AppError> {
     let path = app.path(STATE_PATH);
     if !path.exists() {
         return Ok(ToolStateFile::default());
@@ -3159,10 +3245,15 @@ fn load_state(app: &AppState) -> Result<ToolStateFile, AppError> {
     }
 }
 
+#[cfg(test)]
 fn save_state(app: &AppState, state: &ToolStateFile) -> Result<(), AppError> {
     let _guard = STATE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    save_state_unlocked(app, state)
+}
+
+fn save_state_unlocked(app: &AppState, state: &ToolStateFile) -> Result<(), AppError> {
     let state_dir = app.path("state");
     fs::create_dir_all(&state_dir)?;
     let final_path = app.path(STATE_PATH);
@@ -3183,22 +3274,50 @@ fn persist_action_state(
     source: Option<String>,
     output: &str,
 ) -> Result<(), AppError> {
-    let mut state = load_state(app)?;
     let now = OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .unwrap_or_else(|_| "unknown".to_string());
-    let entry = state.tools.entry(tool.id.clone()).or_default();
-    entry.source = source;
-    entry.wanted_version = tool.package_name.clone();
-    entry.updated_at = Some(now.clone());
-    if success {
-        entry.installed_at = entry.installed_at.clone().or(Some(now));
-        entry.installed_version = detect_version(app, tool);
-        entry.last_error = None;
+    let version = if success {
+        operations::without_cancellation(|| detect_version(app, tool))
     } else {
-        entry.last_error = Some(output.chars().take(2000).collect());
-    }
-    save_state(app, &state)
+        None
+    };
+    update_state(app, |state| {
+        let entry = state.tools.entry(tool.id.clone()).or_default();
+        entry.source = source;
+        entry.wanted_version = tool.package_name.clone();
+        entry.updated_at = Some(now.clone());
+        if success {
+            entry.installed_at = entry.installed_at.clone().or(Some(now));
+            entry.installed_version = version;
+            entry.last_error = None;
+        } else {
+            entry.last_error = Some(output.chars().take(2000).collect());
+        }
+    })
+}
+
+fn update_state(app: &AppState, update: impl FnOnce(&mut ToolStateFile)) -> Result<(), AppError> {
+    let _guard = STATE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let mut state = load_state_unlocked(app)?;
+    update(&mut state);
+    save_state_unlocked(app, &state)
+}
+
+fn save_probe_state(
+    app: &AppState,
+    original: &ToolStateFile,
+    probed: &ToolStateFile,
+) -> Result<(), AppError> {
+    update_state(app, |latest| {
+        for (id, result) in &probed.tools {
+            // A concurrent install/uninstall owns any changed entry. Never
+            // overwrite it with the snapshot taken before the probe ran.
+            if latest.tools.get(id) == original.tools.get(id) {
+                latest.tools.insert(id.clone(), result.clone());
+            }
+        }
+    })
 }
 
 fn verify_download_integrity(tool: &ToolDefinition, path: &Path) -> Result<(), AppError> {
@@ -3567,7 +3686,7 @@ fn push_path_check(
     });
 }
 
-fn package_integrity_checks(app: &AppState) -> Vec<HealthCheck> {
+fn package_integrity_checks(app: &AppState, node_view: Option<&ToolView>) -> Vec<HealthCheck> {
     let mut checks = Vec::new();
     for (id, label, relative, required) in [
         ("launcher-start", "一键启动脚本", "Start.cmd", true),
@@ -3619,7 +3738,15 @@ fn package_integrity_checks(app: &AppState) -> Vec<HealthCheck> {
 
     let node_root = app.path("apps/node");
     if node_root.exists() {
-        match validate_portable_npm(app) {
+        let npm = match node_view {
+            Some(view) if view.status == ToolStatus::Ready => Ok("启动检查通过".to_string()),
+            Some(view) => Err(view
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "Node/npm 未就绪".into())),
+            None => validate_portable_npm(app),
+        };
+        match npm {
             Ok(version) => checks.push(HealthCheck {
                 id: "portable-npm".to_string(),
                 label: "便携 npm".to_string(),
@@ -3647,8 +3774,10 @@ fn probe_write_speed(app: &AppState, force: bool) -> Option<HealthCheck> {
         return None;
     }
 
-    let probe_dir = app.path("state/temp/_speed_probe");
-    let _ = fs::remove_dir_all(&probe_dir);
+    let probe_dir = app.path("state/temp").join(format!(
+        "_speed_probe_{}",
+        OffsetDateTime::now_utc().unix_timestamp_nanos()
+    ));
     if fs::create_dir_all(&probe_dir).is_err() {
         return Some(HealthCheck {
             id: "root-write-speed".to_string(),
@@ -3683,22 +3812,19 @@ fn probe_write_speed(app: &AppState, force: bool) -> Option<HealthCheck> {
         });
     }
 
-    let ms_per_file = elapsed_ms / NUM_FILES as u64;
+    let ms_per_file = (elapsed_ms as f64 / NUM_FILES as f64).max(0.001);
 
-    let (status, message) = if ms_per_file <= 5 {
+    let (status, message) = if ms_per_file <= 5.0 {
         (
             CheckStatus::Ok,
-            format!(
-                "写入速度正常（约 {:.0} 个文件/秒）",
-                1000.0 / ms_per_file as f64
-            ),
+            format!("写入速度正常（约 {:.0} 个文件/秒）", 1000.0 / ms_per_file),
         )
-    } else if ms_per_file <= 100 {
+    } else if ms_per_file <= 100.0 {
         (
             CheckStatus::Warning,
             format!(
                 "写入速度偏慢（约 {:.0} 个文件/秒），大型 AI CLI 安装可能需要较长时间",
-                1000.0 / ms_per_file as f64
+                1000.0 / ms_per_file
             ),
         )
     } else {
@@ -3706,7 +3832,7 @@ fn probe_write_speed(app: &AppState, force: bool) -> Option<HealthCheck> {
             CheckStatus::Error,
             format!(
                 "写入速度极慢（约 {:.0} 个文件/秒），npm 安装/更新可能超时失败。建议：在设置中增大超时时间",
-                1000.0 / ms_per_file as f64
+                1000.0 / ms_per_file
             ),
         )
     };
@@ -4085,6 +4211,10 @@ pub fn delete_custom_tool(app: &AppState, tool_id: String) -> Result<(), AppErro
 
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "process_tests.rs"]
+mod process_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4881,7 +5011,7 @@ async function checkForUpdates(runningProcess, exitListener) {
     #[test]
     fn save_settings_sanitizes_workspace_path_and_creates_directory() {
         let (_temp, app) = fixture();
-        save_settings(&app, "global", r"..\evil\workspace", true).unwrap();
+        save_settings(&app, "global", r"..\evil\workspace", true, 600).unwrap();
 
         let saved: Settings =
             serde_json::from_str(&fs::read_to_string(app.path(SETTINGS_PATH)).unwrap()).unwrap();
@@ -4894,7 +5024,7 @@ async function checkForUpdates(runningProcess, exitListener) {
     fn save_settings_accepts_absolute_workspace_inside_root() {
         let (_temp, app) = fixture();
         let workspace = app.path("workspace").join("nested");
-        save_settings(&app, "global", &display_path(&workspace), false).unwrap();
+        save_settings(&app, "global", &display_path(&workspace), false, 600).unwrap();
 
         let saved: Settings =
             serde_json::from_str(&fs::read_to_string(app.path(SETTINGS_PATH)).unwrap()).unwrap();
@@ -4905,7 +5035,7 @@ async function checkForUpdates(runningProcess, exitListener) {
     #[test]
     fn save_settings_rejects_absolute_workspace_outside_root() {
         let (_temp, app) = fixture();
-        save_settings(&app, "global", r"C:\outside\workspace", false).unwrap();
+        save_settings(&app, "global", r"C:\outside\workspace", false, 600).unwrap();
 
         let saved: Settings =
             serde_json::from_str(&fs::read_to_string(app.path(SETTINGS_PATH)).unwrap()).unwrap();
@@ -4915,8 +5045,76 @@ async function checkForUpdates(runningProcess, exitListener) {
     #[test]
     fn save_settings_rejects_unknown_network_mode() {
         let (_temp, app) = fixture();
-        let error = save_settings(&app, "unknown", "workspace", false).unwrap_err();
+        let error = save_settings(&app, "unknown", "workspace", false, 600).unwrap_err();
         assert!(error.to_string().contains("未知网络模式"));
+    }
+
+    #[test]
+    fn saved_timeout_survives_reload_and_old_settings_have_default() {
+        let (_temp, app) = fixture();
+        assert_eq!(load_settings(&app).unwrap().install_timeout, 600);
+        save_settings(&app, "global", "workspace", false, 1200).unwrap();
+        assert_eq!(load_settings(&app).unwrap().install_timeout, 1200);
+        assert_eq!(get_dashboard(&app, false).unwrap().install_timeout, 1200);
+        save_settings(&app, "global", "workspace", false, u64::MAX).unwrap();
+        assert_eq!(load_settings(&app).unwrap().install_timeout, 3600);
+    }
+
+    #[test]
+    fn stale_probe_preserves_concurrent_install_and_uninstall() {
+        let (_temp, app) = fixture();
+        update_state(&app, |state| {
+            for id in ["node", "git"] {
+                state.tools.insert(
+                    id.into(),
+                    PersistedToolState {
+                        installed_version: Some("old".into()),
+                        ..Default::default()
+                    },
+                );
+            }
+        })
+        .unwrap();
+        let original = load_state(&app).unwrap();
+        let mut probed = original.clone();
+        probed.tools.get_mut("node").unwrap().last_error = Some("stale probe error".into());
+        let other_app = app.clone();
+        std::thread::spawn(move || {
+            update_state(&other_app, |state| {
+                state.tools.get_mut("node").unwrap().installed_version = Some("new".into());
+                state.tools.remove("git");
+            })
+            .unwrap()
+        })
+        .join()
+        .unwrap();
+        save_probe_state(&app, &original, &probed).unwrap();
+        let saved = load_state(&app).unwrap();
+        assert_eq!(
+            saved.tools["node"].installed_version.as_deref(),
+            Some("new")
+        );
+        assert_eq!(saved.tools["node"].last_error, None);
+        assert!(!saved.tools.contains_key("git"));
+    }
+
+    #[test]
+    fn forced_dashboard_includes_write_speed_diagnostic() {
+        let (_temp, app) = fixture();
+        assert!(!get_dashboard(&app, false)
+            .unwrap()
+            .health
+            .checks
+            .iter()
+            .any(|check| check.id == "root-write-speed"));
+        let health = get_dashboard(&app, true).unwrap().health;
+        let speed = health
+            .checks
+            .iter()
+            .find(|check| check.id == "root-write-speed")
+            .unwrap();
+        assert!(!speed.message.contains("inf"));
+        assert!(!speed.message.contains("NaN"));
     }
 
     #[test]
@@ -5573,7 +5771,7 @@ internal/runtime/maps.memHashAES()"#
         let staging = create_host_staging_dir(&tool, "script-staging-test").unwrap();
         fs::write(staging.join("agy.exe"), "verified").unwrap();
 
-        let cache = promote_local_run_cache(&app, &tool, Some(&staging)).unwrap();
+        let cache = prepare_local_run_cache(&app, &tool, Some(&staging)).unwrap();
         register_local_run_tool(&app, &tool).unwrap();
 
         assert_eq!(
