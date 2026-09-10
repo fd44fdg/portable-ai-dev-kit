@@ -35,7 +35,7 @@
     {
       "id": "claude",
       "name": "Claude Code",
-      "description": "Anthropic 官方AI编程助手（已在工具清单中）",
+      "description": "Anthropic 官方 AI 编程助手，可从工具市场安装",
       "packageName": "@anthropic-ai/claude-code",
       "category": "AI CLI",
       "homepage": "https://docs.anthropic.com/en/docs/claude-code"

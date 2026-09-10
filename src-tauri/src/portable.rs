@@ -900,8 +900,24 @@ fn install_npm_tool(
     // passed). In that case keep the portable copy for transport, promote the
     // leftover local staging tree into a host-side run-cache, and launch from
     // there.
+    let mut final_probe = verify_installed_tool(app, &resolved_tool);
+    if final_probe.is_err()
+        && staging.exists()
+        && !final_probe
+            .as_ref()
+            .err()
+            .is_some_and(|error| looks_like_portable_binary_crash(&error.to_string()))
+    {
+        // robocopy can report success while a removable drive/antivirus
+        // leaves an individual JS file behind. Retry from the verified local
+        // staging tree before reporting a broken install.
+        if replace_destination_from_staging(app, &tool, &staging).is_ok() {
+            final_probe = verify_installed_tool(app, &resolved_tool);
+        }
+    }
+
     let mut local_run_note = None;
-    if let Err(error) = verify_installed_tool(app, &resolved_tool) {
+    if let Err(error) = final_probe {
         let mut detail = error.to_string();
         let staging_still_present = staging.exists();
         if looks_like_portable_binary_crash(&detail) {
@@ -1098,6 +1114,21 @@ fn install_npm_tool_to_staging(
     // Override the cache to the LOCAL drive (apply_portable_env set it to the
     // portable drive's cache/npm). Set AFTER apply_portable_env so we win.
     command.env("NPM_CONFIG_CACHE", display_path(&local_cache));
+    if package_name.starts_with("@earendil-works/pi-coding-agent") {
+        command.args([
+            "--omit=optional",
+            "--ignore-scripts",
+            "--prefer-offline",
+            "--fetch-retries",
+            "1",
+            "--fetch-timeout",
+            "30000",
+            "--fetch-retry-mintimeout",
+            "1000",
+            "--fetch-retry-maxtimeout",
+            "5000",
+        ]);
+    }
     prepend_path(&mut command, &node_root);
 
     let output = match run_command_with_timeout(command, timeout) {
@@ -1425,6 +1456,18 @@ fn swap_staged_install_into_place(
     }
 
     Ok(())
+}
+
+fn replace_destination_from_staging(
+    app: &AppState,
+    tool: &ToolDefinition,
+    staging: &Path,
+) -> Result<(), AppError> {
+    let destination = app.path(&tool.base_path);
+    if destination.exists() {
+        remove_dir_all_retry(&destination)?;
+    }
+    copy_dir_all(staging, &destination)
 }
 
 fn commit_staged_install(app: &AppState, tool: &ToolDefinition) -> Result<(), AppError> {
@@ -2451,18 +2494,19 @@ fn tar_output_only_has_timestamp_warnings(output: &std::process::Output) -> bool
         return false;
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let mut saw_warning = false;
+    let mut saw_timestamp_warning = false;
     for line in stderr
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
     {
-        if !line.contains("Can't restore time: Invalid argument") {
+        if line.contains("Can't restore time: Invalid argument") {
+            saw_timestamp_warning = true;
+        } else if line != "tar.exe: Error exit delayed from previous errors." {
             return false;
         }
-        saw_warning = true;
     }
-    saw_warning
+    saw_timestamp_warning
 }
 
 fn incomplete_install_message(tool: &ToolDefinition) -> String {
@@ -2746,7 +2790,7 @@ pub fn install_marketplace_tool(
     }
 
     // Not in manifest, add as custom tool first, then install
-    add_custom_tool_unlocked(
+    let new_tool_id = add_custom_tool_unlocked(
         app,
         name.clone(),
         "npm",
@@ -2756,11 +2800,7 @@ pub fn install_marketplace_tool(
     )?;
 
     let updated_manifest = load_manifest(app)?;
-    if let Some(tool) = updated_manifest
-        .tools
-        .iter()
-        .find(|t| t.id == custom_tool_id)
-    {
+    if let Some(tool) = updated_manifest.tools.iter().find(|t| t.id == new_tool_id) {
         return install_tool(app, &updated_manifest, &settings, tool, timeout);
     }
 
@@ -4525,7 +4565,7 @@ async function checkForUpdates(runningProcess, exitListener) {
         let output = std::process::Output {
             status: std::process::ExitStatus::from_raw(1),
             stdout: vec![],
-            stderr: b"node-v24.11.1-win-x64/npm.ps1: Can't restore time: Invalid argument\r\nnode-v24.11.1-win-x64/npx: Can't restore time: Invalid argument\r\n".to_vec(),
+            stderr: b"node-v24.11.1-win-x64/node_modules/npm/package.json: Can't restore time: Invalid argument\r\nnode-v24.11.1-win-x64/node_modules/npm/README.md: Can't restore time: Invalid argument\r\nnode-v24.11.1-win-x64/npm: Can't restore time: Invalid argument\r\ntar.exe: Error exit delayed from previous errors.\r\n".to_vec(),
         };
 
         assert!(tar_output_only_has_timestamp_warnings(&output));

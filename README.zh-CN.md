@@ -2,7 +2,7 @@
 
 便携 AI 开发套件是一个面向 Windows x64 的桌面控制台，用于把 AI 开发工具放进 U 盘、移动硬盘或外置 SSD 中随身携带。
 
-它的目标是解决频繁更换工作设备时没有开发环境的问题：即使目标电脑没有安装 Node.js、Git、Codex CLI、Claude Code、Gemini CLI，也可以通过移动盘里的集成环境安装、更新、卸载和运行这些工具。
+它的目标是解决频繁更换工作设备时没有开发环境的问题：即使目标电脑没有安装 Node.js、Git、Codex CLI、Pi Coding Agent、Antigravity CLI，也可以通过移动盘里的集成环境安装、更新、卸载和运行这些工具。
 
 [English](README.md)
 
@@ -15,8 +15,8 @@
 - 安装和管理 Node.js、Git 等便携运行时。
 - 安装和管理 AI CLI 工具：
   - Codex CLI：`@openai/codex`
-  - Claude Code：`@anthropic-ai/claude-code`
-  - Gemini CLI：`@google/gemini-cli`
+  - Pi Coding Agent：`@earendil-works/pi-coding-agent`
+  - Antigravity CLI
 - 显示已安装版本、目标来源、安装路径、启动入口和宿主机可用性。
 - 支持一键安装、更新、卸载、登录和运行。
 - 启动 AI 工具时把 `HOME`、`USERPROFILE`、`APPDATA`、`LOCALAPPDATA`、`XDG_*` 重定向到移动盘 `state/` 目录。

@@ -69,17 +69,17 @@
       }
     },
     {
-      "id": "claude",
-      "name": "Claude Code",
+      "id": "pi",
+      "name": "Pi Coding Agent",
       "kind": "ai-cli",
       "required": false,
-      "basePath": "tools/claude",
-      "packageName": "@anthropic-ai/claude-code@latest",
-      "versionCommand": ["node_modules/.bin/claude.cmd", "--version"],
-      "hostVersionCommand": ["claude", "--version"],
-      "binPaths": ["node_modules/.bin/claude.cmd"],
-      "runCommand": ["node_modules/.bin/claude.cmd"],
-      "loginCommand": ["node_modules/.bin/claude.cmd"],
+      "basePath": "tools/pi",
+      "packageName": "@earendil-works/pi-coding-agent@latest",
+      "versionCommand": ["node_modules/.bin/pi.cmd", "--version"],
+      "hostVersionCommand": ["pi", "--version"],
+      "binPaths": ["node_modules/.bin/pi.cmd"],
+      "runCommand": ["node_modules/.bin/pi.cmd"],
+      "loginCommand": [],
       "install": {
         "type": "npm",
         "dependsOn": ["node"]

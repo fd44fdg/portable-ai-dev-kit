@@ -2,7 +2,7 @@
 
 Portable AI Dev Kit is a Windows x64 desktop control center for carrying AI developer tools on a USB drive, external SSD, or portable work disk.
 
-It is designed for people who frequently switch computers and cannot rely on the host machine having Node.js, Git, Codex CLI, Claude Code, Gemini CLI, or matching configuration already installed.
+It is designed for people who frequently switch computers and cannot rely on the host machine having Node.js, Git, Codex CLI, Pi Coding Agent, Antigravity CLI, or matching configuration already installed.
 
 [中文说明](README.zh-CN.md)
 
@@ -15,8 +15,8 @@ It is designed for people who frequently switch computers and cannot rely on the
 - Installs and manages portable runtimes such as Node.js and Git.
 - Installs and manages AI CLI tools:
   - Codex CLI: `@openai/codex`
-  - Claude Code: `@anthropic-ai/claude-code`
-  - Gemini CLI: `@google/gemini-cli`
+  - Pi Coding Agent: `@earendil-works/pi-coding-agent`
+  - Antigravity CLI
 - Shows installed versions, target sources, install paths, launch entries, and host-machine availability.
 - Supports one-click install, update, uninstall, login, and launch actions.
 - Redirects `HOME`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, and `XDG_*` paths to the portable `state/` directory when launching AI tools.
