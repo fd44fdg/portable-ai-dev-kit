@@ -810,30 +810,11 @@ fn install_tool(
     }
     save_state(app, &state)?;
 
-    let result = match tool.install.install_type {
+    match tool.install.install_type {
         InstallType::Npm => install_npm_tool(app, settings, tool, timeout),
         InstallType::Archive => install_archive_tool(app, manifest, settings, tool),
         InstallType::PowershellScript => install_powershell_script_tool(app, tool),
-    }?;
-
-    // npm and PowerShell-script installations perform staged + final probes
-    // inside their transaction. Archive installers still need this generic
-    // manifest-defined entry-point verification.
-    if matches!(tool.install.install_type, InstallType::Archive) && result.success {
-        if let Err(error) = verify_installed_tool(app, tool) {
-            let detail = error.to_string();
-            persist_action_state(app, tool, false, None, &detail)?;
-            return Ok(ToolCommandResult {
-                tool_id: tool.id.clone(),
-                action: result.action,
-                success: false,
-                message: format!("{} 安装后验证失败", tool.name),
-                output: format!("{}\n{}", result.output, detail),
-            });
-        }
     }
-
-    Ok(result)
 }
 
 fn install_npm_tool(
@@ -994,13 +975,8 @@ fn install_npm_tool(
             }
             // Give antivirus / crashed children a moment to release handles.
             std::thread::sleep(std::time::Duration::from_millis(400));
-            // Best-effort rollback: ignore errors from file locks (the crashed
-            // Bun process may still hold handles); the new install remains on
-            // the portable drive and is functionally valid for transport.
             if let Err(rollback_error) = rollback_staged_install(app, tool) {
-                detail.push_str(&format!("\n注意：回滚旧版本失败（文件可能被其他进程锁定），新版保留在 {}，不影响缓存运行。",
-                    display_path(&app.path(&tool.base_path))));
-                let _ = rollback_error;
+                detail.push_str(&format!("\n回滚失败：{}", rollback_error));
             }
             unregister_local_run_tool(app, &tool.id);
             persist_action_state(app, &resolved_tool, false, Some(package_name), &detail)?;
@@ -1388,9 +1364,14 @@ fn swap_staged_install_into_place(
     }
     fs::create_dir_all(app.path("cache/extract"))?;
 
-    // Remove any stale backup from a prior run.
+    // An existing backup may be the only recoverable copy after a failed
+    // rollback or interrupted install. Never discard it on the next attempt.
     if backup.exists() {
-        let _ = remove_dir_all_retry(&backup);
+        return Err(AppError::Message(format!(
+            "{} 存在尚未处理的安装备份：{}；请先恢复或确认该备份后再重试安装。",
+            tool.name,
+            display_path(&backup)
+        )));
     }
 
     // Preserve current install as rollback target. Rename (not copy) so this
@@ -1482,18 +1463,23 @@ fn rollback_staged_install(app: &AppState, tool: &ToolDefinition) -> Result<(), 
     let destination = app.path(&tool.base_path);
     let backup = app.path(&format!("cache/extract/{}-backup", tool.id));
     if destination.exists() {
-        // Use retry to handle file locks from crashed child processes.
-        // Failure here is non-fatal — the caller may still recover via
-        // a host run-cache even when the portable tree is locked.
-        let _ = remove_dir_all_retry(&destination);
+        remove_dir_all_retry(&destination).map_err(|error| {
+            AppError::Message(format!(
+                "无法移除失败的安装 {}：{}；恢复备份（如有）仍保留在 {}。",
+                display_path(&destination),
+                error,
+                display_path(&backup)
+            ))
+        })?;
     }
     if backup.exists() {
-        if destination.exists() {
-            let _ = remove_dir_all_retry(&destination);
-        }
-        if !destination.exists() {
-            fs::rename(&backup, &destination)?;
-        }
+        fs::rename(&backup, &destination).map_err(|error| {
+            AppError::Message(format!(
+                "无法恢复旧版本：{}；备份仍保留在 {}。",
+                error,
+                display_path(&backup)
+            ))
+        })?;
     }
     Ok(())
 }
@@ -1992,9 +1978,7 @@ fn install_archive_tool(
         .as_ref()
         .ok_or_else(|| AppError::Message(format!("{} 未配置归档文件名", tool.name)))?;
     let download_path = app.path(&format!("cache/downloads/{}", archive_name));
-    let destination = app.path(&tool.base_path);
     let staging = app.path(&format!("cache/extract/{}-staging", tool.id));
-    let backup = app.path(&format!("cache/extract/{}-backup", tool.id));
     fs::create_dir_all(download_path.parent().unwrap_or(&app.root))?;
 
     if !download_path.exists() {
@@ -2059,9 +2043,6 @@ fn install_archive_tool(
     if staging.exists() {
         fs::remove_dir_all(&staging)?;
     }
-    if backup.exists() {
-        fs::remove_dir_all(&backup)?;
-    }
     fs::create_dir_all(&staging)?;
 
     let local_archive = prepare_local_archive_copy(&download_path, archive_name)?;
@@ -2100,21 +2081,25 @@ fn install_archive_tool(
     }
     if success {
         flatten_single_root(&staging)?;
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if destination.exists() {
-            fs::rename(&destination, &backup)?;
-        }
-        if let Err(error) = fs::rename(&staging, &destination) {
-            if backup.exists() && !destination.exists() {
-                let _ = fs::rename(&backup, &destination);
+        swap_staged_install_into_place(app, tool, &staging)?;
+        if let Err(error) = verify_installed_tool(app, tool) {
+            if !combined.is_empty() {
+                combined.push('\n');
             }
-            return Err(error.into());
+            combined.push_str(&error.to_string());
+            if let Err(rollback_error) = rollback_staged_install(app, tool) {
+                combined.push_str(&format!("\n回滚失败：{}", rollback_error));
+            }
+            persist_action_state(app, tool, false, Some(url.to_string()), &combined)?;
+            return Ok(ToolCommandResult {
+                tool_id: tool.id.clone(),
+                action: "install".to_string(),
+                success: false,
+                message: format!("{} 安装后验证失败", tool.name),
+                output: combined,
+            });
         }
-        if backup.exists() {
-            fs::remove_dir_all(&backup)?;
-        }
+        commit_staged_install(app, tool)?;
     } else {
         let _ = fs::remove_dir_all(&staging);
     }
@@ -2312,7 +2297,9 @@ fn install_powershell_script_tool(
         }
 
         if !local_run {
-            let _ = rollback_staged_install(app, tool);
+            if let Err(rollback_error) = rollback_staged_install(app, tool) {
+                detail.push_str(&format!("\n回滚失败：{}", rollback_error));
+            }
             if staging.exists() {
                 let _ = remove_dir_all_retry(&staging);
             }
@@ -4155,6 +4142,116 @@ mod tests {
         assert!(app.path("state/home").exists());
         assert!(app.path("workspace").exists());
         assert!(app.path(STATE_PATH).exists());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn archive_failed_final_probe_restores_previous_install() {
+        let (_temp, app) = fixture();
+        let manifest = load_manifest(&app).unwrap();
+        let settings = load_settings(&app).unwrap();
+        let mut tool = manifest.tools[0].clone();
+        let archive_name = format!(
+            "transaction-test-{}.tar",
+            app.root.file_name().unwrap().to_string_lossy()
+        );
+        tool.install.archive_name = Some(archive_name.clone());
+        let destination = app.path(&tool.base_path);
+        fs::create_dir_all(&destination).unwrap();
+        fs::write(destination.join("node.exe"), "previous installation").unwrap();
+
+        let source = app.path("archive-source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("node.exe"), "invalid replacement executable").unwrap();
+        let archive = app.path(&format!("cache/downloads/{}", archive_name));
+        fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        let output = Command::new("tar.exe")
+            .arg("-cf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&source)
+            .arg(".")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", command_output(&output));
+
+        let result = install_tool(
+            &app,
+            &manifest,
+            &settings,
+            &tool,
+            std::time::Duration::from_secs(5),
+        );
+        let _ = fs::remove_file(
+            env::temp_dir()
+                .join("portable-ai-dev-kit/archives")
+                .join(&archive_name),
+        );
+        let result = result.unwrap();
+
+        assert!(!result.success);
+        assert_eq!(
+            fs::read_to_string(destination.join("node.exe")).unwrap(),
+            "previous installation"
+        );
+        assert!(!app.path("cache/extract/node-backup").exists());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn locked_destination_rollback_reports_failure_and_preserves_backup() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let (_temp, app) = fixture();
+        let manifest = load_manifest(&app).unwrap();
+        let tool = &manifest.tools[0];
+        let destination = app.path(&tool.base_path);
+        let backup = app.path("cache/extract/node-backup");
+        fs::create_dir_all(&destination).unwrap();
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(destination.join("node.exe"), "invalid replacement").unwrap();
+        fs::write(backup.join("node.exe"), "previous installation").unwrap();
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(destination.join("node.exe"))
+            .unwrap();
+
+        let result = rollback_staged_install(&app, tool);
+        drop(locked);
+
+        assert!(result.is_err(), "a blocked rollback must report failure");
+        assert_eq!(
+            fs::read_to_string(backup.join("node.exe")).unwrap(),
+            "previous installation"
+        );
+    }
+
+    #[test]
+    fn swap_preserves_unresolved_previous_backup() {
+        let (_temp, app) = fixture();
+        let manifest = load_manifest(&app).unwrap();
+        let tool = &manifest.tools[0];
+        let destination = app.path(&tool.base_path);
+        let backup = app.path("cache/extract/node-backup");
+        let staging = app.path("cache/extract/node-staging");
+        for path in [&destination, &backup, &staging] {
+            fs::create_dir_all(path).unwrap();
+        }
+        fs::write(destination.join("node.exe"), "failed installation").unwrap();
+        fs::write(backup.join("node.exe"), "previous installation").unwrap();
+        fs::write(staging.join("node.exe"), "next attempt").unwrap();
+
+        assert!(swap_staged_install_into_place(&app, tool, &staging).is_err());
+        assert_eq!(
+            fs::read_to_string(backup.join("node.exe")).unwrap(),
+            "previous installation"
+        );
+        assert_eq!(
+            fs::read_to_string(destination.join("node.exe")).unwrap(),
+            "failed installation"
+        );
+        assert!(staging.exists());
     }
 
     #[test]
