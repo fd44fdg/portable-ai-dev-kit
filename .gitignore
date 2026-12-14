@@ -15,6 +15,7 @@ old-portable-ai-dev-kit/
 Microsoft/
 .antigravitycli/
 .planning/
+.codegraph/
 .cachenpm/
 .choccy/
 .orbit/
