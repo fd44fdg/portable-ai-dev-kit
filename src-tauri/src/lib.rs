@@ -293,7 +293,8 @@ fn run_headless_command_or_exit() -> bool {
     let result = match command {
         "--health-check" => run_headless_health_check(),
         "--export-diagnostics" => run_headless_diagnostics_export(),
-        "--install-tool" => run_headless_tool_install(args.get(1).map(String::as_str)),
+        "--install-tool" => run_headless_tool_action(args.get(1).map(String::as_str), "install"),
+        "--update-tool" => run_headless_tool_action(args.get(1).map(String::as_str), "update"),
         _ => return false,
     };
 
@@ -322,12 +323,12 @@ fn run_headless_diagnostics_export() -> Result<(), AppError> {
     Ok(())
 }
 
-fn run_headless_tool_install(tool_id: Option<&str>) -> Result<(), AppError> {
+fn run_headless_tool_action(tool_id: Option<&str>, action: &str) -> Result<(), AppError> {
     let tool_id = tool_id
         .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| AppError::Message("--install-tool 需要提供工具 id".to_string()))?;
+        .ok_or_else(|| AppError::Message(format!("--{}-tool 需要提供工具 id", action)))?;
     let app = AppState::discover()?;
-    let result = tool_action(&app, ToolActionRequest::new(tool_id.to_string(), "install"))?;
+    let result = tool_action(&app, ToolActionRequest::new(tool_id.to_string(), action))?;
     println!(
         "tool={} action={} success={} message={}",
         result.tool_id, result.action, result.success, result.message

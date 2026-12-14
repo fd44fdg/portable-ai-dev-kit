@@ -99,8 +99,7 @@
       "install": {
         "type": "powershell-script",
         "scriptUrl": "https://antigravity.google/cli/install.ps1",
-        "scriptArgs": ["--skip-path", "--skip-aliases"],
-        "sha256": "51c2cb4fada22ce0228da71b9506370383d6544bfebcec85fe7616a52b805344"
+        "scriptArgs": ["--skip-path", "--skip-aliases"]
       }
     }
   ]

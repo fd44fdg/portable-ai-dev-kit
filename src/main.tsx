@@ -43,6 +43,7 @@ type ToolView = {
   launchPath?: string;
   hostAvailable: boolean;
   hostVersion?: string;
+  localRunCache?: boolean;
   lastError?: string;
 };
 
@@ -401,14 +402,19 @@ function App() {
           : { toolId, timeoutSecs, operationId };
       const result = await invoke<ToolCommandResult>(action, args);
       installOperationRef.current = null;
+      if (installTimerRef.current !== null) {
+        window.clearInterval(installTimerRef.current);
+        installTimerRef.current = null;
+      }
       if (!isMountedRef.current) return;
       const combined = [result.message, result.output].filter(Boolean).join('\n');
       if (combined) setLog(combined);
 
-      // Keep ownership until refresh finishes so cleanup cannot affect another operation.
+      // Refresh dashboard from persisted state (force=false) so UI switches
+      // immediately instead of blocking ~1 min re-probing every tool & USB speed.
       if (action !== 'launch_tool') {
         try {
-          await load(true, true);
+          await load(true, false);
         } catch (refreshError) {
           if (isMountedRef.current) {
             const msg = extractErrorMessage(refreshError, t);
@@ -681,10 +687,23 @@ function App() {
     return mode === 'china' ? t('networkModeChina') : t('networkModeGlobal');
   }
 
-  function portableStateText(tool: ToolView): string {
-    if (tool.status === 'ready') return t('factInstalledOnDrive');
-    if (tool.hostAvailable) return t('factHostOnly');
-    return t('factNeedsInstall');
+  function runModeText(tool: ToolView): string {
+    if (tool.status === 'missing') return t('factRunModeNotInstalled');
+    if (tool.localRunCache) return t('factRunModeLocalCache');
+    return t('factRunModePortable');
+  }
+
+  function healthCheckLabel(check: HealthCheck): string {
+    const map: Record<string, string> = {
+      'root-writable': t('healthLabelRootWritable'),
+      'disk-space': t('healthLabelDiskSpace'),
+      'portable-npm': t('healthLabelPortableNpm'),
+      'root-write-speed': t('healthLabelWriteSpeed'),
+      'marketplace-config': t('healthLabelMarketplaceConfig'),
+      'stale-backups': t('healthLabelStaleBackups'),
+      'local-run-cache': t('healthLabelLocalRunCache'),
+    };
+    return map[check.id] ?? check.label;
   }
 
 
@@ -763,7 +782,12 @@ function App() {
           <div className='brand-mark'><Terminal size={22} aria-hidden='true' /></div>
           <div>
             <h1>{t('portableAiDevKit')}</h1>
-            <p>{t('portableControlPanel')}</p>
+            <p>
+              {t('readySummary', {
+                ready: dashboard.tools.filter((tool) => tool.status === 'ready').length,
+                total: dashboard.tools.length,
+              })}
+            </p>
           </div>
         </div>
 
@@ -802,9 +826,6 @@ function App() {
             <Settings2 size={17} />
             {t('settingsTitle')}
           </button>
-          <a className='deerflow-badge' href='https://deerflow.tech' target='_blank' rel='noreferrer'>
-            {t('createdBy')}
-          </a>
         </div>
       </aside>
 
@@ -815,14 +836,6 @@ function App() {
             <h2>{active.name}</h2>
           </div>
           <div className='topbar-actions'>
-            <button
-              className='icon-button'
-              onClick={openSettings}
-              title={t('settingsTitle')}
-              aria-label={t('settingsTitle')}
-            >
-              <Settings2 size={18} />
-            </button>
             <button
               className='icon-button'
               onClick={exportDiagnostics}
@@ -887,10 +900,20 @@ function App() {
                 <dd>{active.hostAvailable ? active.hostVersion ?? t('factHostAvailable') : t('factNotDetected2')}</dd>
               </div>
               <div>
-                <dt>{t('factPortableState')}</dt>
-                <dd>{portableStateText(active)}</dd>
+                <dt>{t('factRunMode')}</dt>
+                <dd>{runModeText(active)}</dd>
               </div>
             </dl>
+
+            {Boolean(active.lastError) && (
+              <div className='tool-error-banner' role='alert'>
+                <AlertTriangle size={16} aria-hidden='true' />
+                <div>
+                  <strong>{t('toolLastError')}</strong>
+                  <span title={active.lastError}>{active.lastError}</span>
+                </div>
+              </div>
+            )}
 
             <div className='actions'>
               <button
@@ -989,7 +1012,7 @@ function App() {
                     <XCircle size={17} />
                   )}
                   <div>
-                    <strong>{check.label}</strong>
+                    <strong>{healthCheckLabel(check)}</strong>
                     <span title={check.message}>{check.message}</span>
                   </div>
                 </div>

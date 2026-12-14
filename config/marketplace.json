@@ -11,10 +11,10 @@
     {
       "id": "freebuff",
       "name": "freebuff",
-      "description": "免费开源的AI CLI工具箱，支持多种AI模型的命令行交互",
+      "description": "Codebuff 官方免费 AI 编程 CLI 工具",
       "packageName": "freebuff",
       "category": "AI CLI",
-      "homepage": "https://deerflow.tech"
+      "homepage": "https://freebuff.com"
     },
     {
       "id": "opencode",
@@ -43,7 +43,7 @@
     {
       "id": "codex",
       "name": "Codex CLI",
-      "description": "OpenAI 官方AI编程助手（已在工具清单中）",
+      "description": "OpenAI 官方 AI 编程助手",
       "packageName": "@openai/codex",
       "category": "AI CLI",
       "homepage": "https://openai.com/index/codex-cli"
@@ -51,7 +51,7 @@
     {
       "id": "antigravity",
       "name": "Antigravity CLI",
-      "description": "Google 官方AI CLI工具（已在工具清单中）",
+      "description": "Google 官方 AI 命令行开发助手",
       "packageName": "antigravity",
       "category": "AI CLI",
       "homepage": "https://antigravity.google"

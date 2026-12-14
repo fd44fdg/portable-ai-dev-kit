@@ -204,11 +204,23 @@ fn timeout_after_parent_exit_stops_inherited_pipe_descendant() {
     inherited_pipe_descendant_is_stopped(false);
 }
 
+// robocopy misparses the `\\?\` extended prefix on some volumes (error 53),
+// so copy_with_robocopy must strip it. Feed it extended-prefixed paths to
+// prove the strip happens before the real robocopy invocation.
+fn with_extended_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if raw.starts_with(r"\\?\") {
+        path.to_path_buf()
+    } else {
+        PathBuf::from(format!(r"\\?\{raw}"))
+    }
+}
+
 #[test]
 fn robocopy_copies_real_directory_tree() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("source");
-    let destination = temp.path().join("destination");
+    let source = with_extended_prefix(&temp.path().join("source"));
+    let destination = with_extended_prefix(&temp.path().join("destination"));
     fs::create_dir_all(source.join("nested")).unwrap();
     fs::write(source.join("nested/package.txt"), "verified package").unwrap();
     Operation::register(None).unwrap().run(|| {

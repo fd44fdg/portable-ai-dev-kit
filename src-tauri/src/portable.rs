@@ -15,6 +15,16 @@ static STATE_LOCK: Mutex<()> = Mutex::new(());
 static ACTION_LOCK: Mutex<()> = Mutex::new(());
 static BOOTSTRAPPED_ROOTS: LazyLock<Mutex<HashSet<PathBuf>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
+type HostPathCacheEntry = (std::time::Instant, Option<String>);
+static HOST_PATH_CACHE: LazyLock<Mutex<Option<HostPathCacheEntry>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+const HOST_PATH_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+const DIFF_BACKUP_MARKER: &str = ".portable-diff-backup";
+const DIFF_BACKUP_ADDED_FILE: &str = ".portable-added-files";
+const PORTABLE_BUNDLE_ARCHIVE: &str = "portable-bundle.tar.gz";
+const PORTABLE_BUNDLE_META: &str = "portable-bundle.json";
+const BUNDLE_FILE_THRESHOLD: usize = 80;
 
 const MAX_COMMAND_OUTPUT_BYTES: usize = 1024 * 1024;
 const NPM_INSTALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
@@ -261,6 +271,7 @@ pub struct ToolView {
     pub launch_path: Option<String>,
     pub host_available: bool,
     pub host_version: Option<String>,
+    pub local_run_cache: bool,
     pub last_error: Option<String>,
 }
 
@@ -436,43 +447,11 @@ pub fn export_diagnostics(app: &AppState) -> Result<DiagnosticsReport, AppError>
 fn check_health_with_tools(
     app: &AppState,
     manifest: &Manifest,
-    settings: &Settings,
+    _settings: &Settings,
     tools: &[ToolView],
     force: bool,
 ) -> Result<HealthReport, AppError> {
     let mut checks = Vec::new();
-
-    push_path_check(&mut checks, "root", "环境根目录", &app.root, true);
-    push_path_check(
-        &mut checks,
-        "manifest",
-        "工具清单",
-        &app.path(MANIFEST_PATH),
-        true,
-    );
-    push_path_check(
-        &mut checks,
-        "marketplace",
-        "工具市场配置",
-        &app.path(MARKETPLACE_PATH),
-        false,
-    );
-    push_path_check(
-        &mut checks,
-        "workspace",
-        "工作目录",
-        &app.path(&settings.workspace_path),
-        false,
-    );
-    checks.extend(package_integrity_checks(
-        app,
-        tools.iter().find(|tool| tool.id == "node"),
-    ));
-
-    // Write-speed probe (only on force refresh, not every load).
-    if let Some(speed_check) = probe_write_speed(app, force) {
-        checks.push(speed_check);
-    }
 
     if let Ok(metadata) = fs::metadata(&app.root) {
         checks.push(HealthCheck {
@@ -486,27 +465,40 @@ fn check_health_with_tools(
             message: if metadata.permissions().readonly() {
                 "根目录为只读，无法写入状态或安装工具".to_string()
             } else {
-                "根目录可写".to_string()
+                "可正常读写".to_string()
             },
         });
     }
 
-    let marketplace_check = validate_marketplace_file(app);
-    checks.push(HealthCheck {
-        id: "marketplace-config".to_string(),
-        label: "工具市场配置".to_string(),
-        status: if marketplace_check.is_ok() {
-            CheckStatus::Ok
-        } else {
-            CheckStatus::Warning
-        },
-        message: match &marketplace_check {
-            Ok(()) => "配置可读取".to_string(),
-            Err(error) => error.to_string(),
-        },
-    });
+    if let Some(space_check) = probe_disk_space(app) {
+        checks.push(space_check);
+    }
 
-    checks.extend(download_integrity_checks(manifest));
+    if let Some(npm_check) = portable_npm_health_check(app, tools.iter().find(|t| t.id == "node")) {
+        checks.push(npm_check);
+    }
+
+    // Write-speed probe (only on force refresh, not every load).
+    if let Some(speed_check) = probe_write_speed(app, force) {
+        checks.push(speed_check);
+    }
+
+    if let Err(error) = validate_marketplace_file(app) {
+        checks.push(HealthCheck {
+            id: "marketplace-config".to_string(),
+            label: "工具市场配置".to_string(),
+            status: CheckStatus::Warning,
+            message: error.to_string(),
+        });
+    }
+
+    if let Some(backup_check) = stale_backup_health_check(app) {
+        checks.push(backup_check);
+    }
+
+    if let Some(cache_check) = local_run_cache_health_check(app, tools) {
+        checks.push(cache_check);
+    }
 
     for tool in &manifest.tools {
         let Some(view) = tools.iter().find(|view| view.id == tool.id) else {
@@ -528,6 +520,18 @@ fn check_health_with_tools(
                     status_label(&view.status),
                     portability_note
                 ),
+            });
+        } else if !tool.required && view.status == ToolStatus::Partial {
+            let detail = view
+                .last_error
+                .as_deref()
+                .filter(|msg| !msg.trim().is_empty())
+                .unwrap_or("安装不完整，建议重新安装或更新修复");
+            checks.push(HealthCheck {
+                id: format!("tool-{}", tool.id),
+                label: format!("{} 状态", tool.name),
+                status: CheckStatus::Warning,
+                message: detail.to_string(),
             });
         }
     }
@@ -552,8 +556,8 @@ pub fn tool_action(
         request.timeout_secs.unwrap_or(settings.install_timeout),
     ));
     match request.action.as_str() {
-        "install" => install_tool(app, &manifest, &settings, tool, timeout),
-        "update" => install_tool(app, &manifest, &settings, tool, timeout),
+        "install" => install_tool(app, &manifest, &settings, tool, timeout, false),
+        "update" => install_tool(app, &manifest, &settings, tool, timeout, true),
         "uninstall" => uninstall_tool(app, tool),
         _ => Err(AppError::Message(format!(
             "未知工具操作：{}",
@@ -625,7 +629,7 @@ fn spawn_terminal_command(
     purpose: &str,
     workspace_dir: Option<String>,
 ) -> Result<String, AppError> {
-    let use_local_run = is_local_run_tool(app, &tool.id);
+    let use_local_run = is_local_run_tool_def(app, tool);
     let mut cache_note = String::new();
     if use_local_run {
         let cache_path = host_run_cache_dir(&tool.id);
@@ -709,6 +713,26 @@ fn spawn_terminal_command(
             ),
         )
     };
+    // Ensure freebuff/codebuff launcher patches are applied even for pre-existing
+    // installs so launching never traps the user in a forced-update loop.
+    if let Some(pkg) = freebuff_family_package(tool) {
+        let tool_root = resolve_tool_root(app, tool);
+        let _ = patch_freebuff_launcher_at_root(&tool_root, pkg);
+    }
+
+    let extra_env_lines = if freebuff_family_package(tool).is_some() {
+        let bin_cache = display_path(&host_run_cache_dir(&format!("{}-bin", tool.id)));
+        format!(
+            "set \"AGY_CLI_DISABLE_AUTO_UPDATE=1\"\r\n\
+             set \"PORTABLE_AI_DISABLE_AUTO_UPDATE=1\"\r\n\
+             set \"PORTABLE_AI_BIN_CACHE_DIR={bin_cache}\"\r\n"
+        )
+    } else {
+        "set \"AGY_CLI_DISABLE_AUTO_UPDATE=1\"\r\n\
+         set \"PORTABLE_AI_DISABLE_AUTO_UPDATE=1\"\r\n"
+            .to_string()
+    };
+
     let bat_content = format!(
         "@echo off\r\n\
          chcp 65001 >nul\r\n\
@@ -729,11 +753,13 @@ fn spawn_terminal_command(
          set \"NPM_CONFIG_CACHE=%KIT_ROOT%\\cache\\npm\"\r\n\
          set \"NPM_CONFIG_PREFIX=%KIT_ROOT%\\apps\\node\"\r\n\
          if not exist \"%NPM_CONFIG_CACHE%\" mkdir \"%NPM_CONFIG_CACHE%\" >nul 2>nul\r\n\
+         {extra_env_lines}\
          set \"PATH=%KIT_ROOT%\\apps\\node;%KIT_ROOT%\\apps\\git\\cmd;%KIT_ROOT%\\apps\\git\\bin;%KIT_ROOT%\\apps\\git\\mingw64\\bin;%PATH%\"\r\n\
          cd /d \"{workspace}\"\r\n\
          {run_line}\
          endlocal\r\n",
         temp_lines = temp_lines,
+        extra_env_lines = extra_env_lines,
         workspace = workspace_str,
         run_line = run_line
     );
@@ -800,6 +826,7 @@ fn install_tool(
     settings: &Settings,
     tool: &ToolDefinition,
     timeout: std::time::Duration,
+    is_update: bool,
 ) -> Result<ToolCommandResult, AppError> {
     operations::set_timeout(timeout);
     operations::check()?;
@@ -823,9 +850,9 @@ fn install_tool(
     save_probe_state(app, &original, &state)?;
 
     let result = match tool.install.install_type {
-        InstallType::Npm => install_npm_tool(app, settings, tool, timeout),
-        InstallType::Archive => install_archive_tool(app, manifest, settings, tool),
-        InstallType::PowershellScript => install_powershell_script_tool(app, tool),
+        InstallType::Npm => install_npm_tool(app, settings, tool, timeout, is_update),
+        InstallType::Archive => install_archive_tool(app, manifest, settings, tool, is_update),
+        InstallType::PowershellScript => install_powershell_script_tool(app, tool, is_update),
     };
     if let Err(stopped) = operations::check() {
         let details = match result {
@@ -842,23 +869,96 @@ fn install_npm_tool(
     settings: &Settings,
     tool: &ToolDefinition,
     timeout: std::time::Duration,
+    is_update: bool,
 ) -> Result<ToolCommandResult, AppError> {
     let package_name = tool
         .package_name
         .clone()
         .ok_or_else(|| AppError::Message(format!("{} 未配置 npm 包", tool.name)))?;
+    let registry = resolve_registry(app, settings)?;
+
+    // Fast path for updates: check the remote version first so an already-current
+    // and healthy installation skips both npm install and slow USB disk I/O.
+    let target_spec = if is_update {
+        npm_update_spec(&package_name)
+    } else {
+        package_name.clone()
+    };
+    if is_update {
+        if let (Some(installed), Some(remote)) = (
+            portable_npm_package_version(app, tool),
+            fetch_npm_target_version(app, &registry, &target_spec),
+        ) {
+            if installed == remote {
+                let mut patch_note = None;
+                if let Some(pkg) = freebuff_family_package(tool) {
+                    patch_note = patch_freebuff_launcher_at_root(&app.path(&tool.base_path), pkg)?;
+                }
+                let verify_root = resolve_tool_root(app, tool);
+                if verify_tool_at_root_with_options(
+                    app,
+                    tool,
+                    &verify_root,
+                    POST_DEPLOY_VERIFY_TIMEOUT,
+                    false,
+                    Some(&registry),
+                )
+                .is_ok()
+                {
+                    let mut output = format!(
+                        "当前已安装版本 {} 与远端最新版本一致，已跳过重复安装。",
+                        installed
+                    );
+                    if let Some(note) = patch_note {
+                        output.push('\n');
+                        output.push_str(&note);
+                    }
+                    persist_action_state(app, tool, true, Some(package_name), &output)?;
+                    return Ok(ToolCommandResult {
+                        tool_id: tool.id.clone(),
+                        action: "update".to_string(),
+                        success: true,
+                        message: format!("{} 已是最新版本（{}）", tool.name, installed),
+                        output,
+                    });
+                }
+            }
+        }
+    }
 
     // Install on the local SSD first; the heavy npm I/O must not hit the
-    // (possibly slow) portable drive. On failure this returns an error with
-    // a Chinese message and the staging dir is already cleaned up.
-    let staging = install_npm_tool_to_staging(app, settings, tool, timeout)?;
+    // (possibly slow) portable drive. Updates reuse a warm SSD staging tree
+    // so unchanged dependencies stay untouched on disk.
+    let (staging, keep_warm) =
+        install_npm_tool_to_staging(app, settings, tool, timeout, is_update)?;
+    let cleanup_staging = |path: &Path| {
+        if !keep_warm && path.exists() {
+            let _ = remove_dir_all_retry(path);
+        }
+    };
+
+    let mut combined = String::new();
+    if let Some(pkg) = freebuff_family_package(tool) {
+        if let Some(patch_note) = patch_freebuff_launcher_at_root(&staging, pkg)? {
+            combined.push_str(&patch_note);
+        }
+    }
 
     // Resolve the actual executable from the package's npm `bin` metadata.
     // A package name is not necessarily a CLI command name: opencode-ai, for
     // example, exposes `opencode`. Validate it while the tree is still on the
     // local SSD so an invalid package never incurs a slow USB deployment.
+    // For freebuff/codebuff, allow `ensureBinaryReady()` to sync the matching
+    // release binary during install/update while keeping background auto-update off.
     let resolved_tool = match resolve_npm_tool_definition(&staging, tool).and_then(|resolved| {
-        verify_tool_at_root(app, &resolved, &staging, timeout)?;
+        verify_tool_at_root_with_options(
+            app,
+            &resolved,
+            &staging,
+            timeout,
+            false,
+            Some(&registry),
+        )?;
         Ok(resolved)
     }) {
         Ok(resolved) => resolved,
@@ -868,12 +968,32 @@ fn install_npm_tool(
         }
     };
 
-    // Move the finished tree onto the portable drive, with rollback. On
-    // failure the previous install is restored and we surface an error.
-    // Cross-device deploys leave `staging` in place so Bun-crash recovery can
-    // promote it into a host SSD run-cache without re-reading the slow USB.
+    // Cross-volume large npm trees (e.g. Pi with 16k+ tiny files): store a
+    // single compressed archive (`portable-bundle.tar.gz` + metadata) on the
+    // portable drive and execute from the host SSD run-cache. This replaces
+    // 30-60 minutes of slow USB small-file random writes with a ~2-5s single
+    // sequential file write while remaining 100% portable across computers.
+    let destination = app.path(&resolved_tool.base_path);
+    if !same_volume(&staging, &destination)
+        && count_files_up_to(&staging, BUNDLE_FILE_THRESHOLD + 1) > BUNDLE_FILE_THRESHOLD
+    {
+        return deploy_npm_as_portable_bundle(
+            app,
+            &resolved_tool,
+            &staging,
+            keep_warm,
+            &package_name,
+            is_update,
+            combined,
+        );
+    }
+
+    // Move or incrementally sync the finished tree onto the portable drive,
+    // with rollback. On failure the previous install is restored and we surface
+    // an error. Cross-device deploys leave `staging` in place so Bun-crash
+    // recovery can promote it into a host SSD run-cache without re-reading USB.
     if let Err(error) = swap_staged_install_into_place(app, tool, &staging) {
-        let _ = remove_dir_all_retry(&staging);
+        cleanup_staging(&staging);
         // Preserve prior error semantics: persist a failure state and return
         // a ToolCommandResult so the UI shows the message.
         persist_action_state(
@@ -885,17 +1005,20 @@ fn install_npm_tool(
         )?;
         return Ok(ToolCommandResult {
             tool_id: tool.id.clone(),
-            action: "install".to_string(),
+            action: if is_update { "update" } else { "install" }.to_string(),
             success: false,
             message: format!("{} 安装失败", tool.name),
             output: error.to_string(),
         });
     }
 
-    let mut combined = String::new();
-    if package_name == "freebuff" || package_name.starts_with("freebuff@") {
-        if let Some(patch_note) = patch_freebuff_index(app, tool)? {
-            combined.push_str(&patch_note);
+    if let Some(pkg) = freebuff_family_package(&resolved_tool) {
+        if combined.is_empty() {
+            if let Some(patch_note) =
+                patch_freebuff_launcher_at_root(&app.path(&resolved_tool.base_path), pkg)?
+            {
+                combined.push_str(&patch_note);
+            }
         }
     }
 
@@ -917,9 +1040,9 @@ fn install_npm_tool(
             .err()
             .is_some_and(|error| looks_like_portable_binary_crash(&error.to_string()))
     {
-        // robocopy can report success while a removable drive/antivirus
-        // leaves an individual JS file behind. Retry from the verified local
-        // staging tree before reporting a broken install.
+        // A removable drive/antivirus can occasionally drop an individual JS
+        // file. Retry from the verified local staging tree before reporting a
+        // broken install.
         if replace_destination_from_staging(app, tool, &staging).is_ok() {
             final_probe = verify_installed_tool(app, &resolved_tool);
         }
@@ -964,9 +1087,7 @@ fn install_npm_tool(
         }
 
         if local_run_note.is_none() {
-            if staging.exists() {
-                let _ = remove_dir_all_retry(&staging);
-            }
+            cleanup_staging(&staging);
             // Give antivirus / crashed children a moment to release handles.
             std::thread::sleep(std::time::Duration::from_millis(400));
             if let Err(rollback_error) = rollback_staged_install(app, tool) {
@@ -975,7 +1096,7 @@ fn install_npm_tool(
             persist_action_state(app, &resolved_tool, false, Some(package_name), &detail)?;
             return Ok(ToolCommandResult {
                 tool_id: resolved_tool.id.clone(),
-                action: "install".to_string(),
+                action: if is_update { "update" } else { "install" }.to_string(),
                 success: false,
                 message: format!("{} 安装后验证失败", resolved_tool.name),
                 output: detail,
@@ -983,9 +1104,7 @@ fn install_npm_tool(
         }
     }
 
-    if staging.exists() {
-        let _ = remove_dir_all_retry(&staging);
-    }
+    cleanup_staging(&staging);
 
     if let Some(note) = local_run_note {
         if !combined.is_empty() {
@@ -1006,10 +1125,12 @@ fn install_npm_tool(
 
     Ok(ToolCommandResult {
         tool_id: resolved_tool.id.clone(),
-        action: "install".to_string(),
+        action: if is_update { "update" } else { "install" }.to_string(),
         success: true,
         message: if combined.contains("本机 SSD 运行缓存") {
             format!("{} 已安装（本机运行缓存模式）", resolved_tool.name)
+        } else if is_update {
+            format!("{} 已更新并验证可运行", resolved_tool.name)
         } else {
             format!("{} 已安装并验证可运行", resolved_tool.name)
         },
@@ -1019,13 +1140,7 @@ fn install_npm_tool(
 
 /// Install an npm AI-CLI package into a staging directory on the local SSD
 /// (env::temp_dir()) instead of directly onto the (possibly slow) portable
-/// drive. Returns the staging path on success. The caller is responsible for
-/// moving the staging tree into the final tool base path.
-///
-/// Doing the heavy npm I/O on the local drive sidesteps the small-file write
-/// latency of slow USB/removable drives, which previously caused installs to
-/// blow past NPM_INSTALL_TIMEOUT. The npm *cache* is also pointed at a local
-/// dir for the same reason.
+/// drive. Returns `(staging_path, keep_warm)` on success.
 fn create_host_staging_dir(tool: &ToolDefinition, category: &str) -> Result<PathBuf, AppError> {
     let staging_root = env::temp_dir().join("portable-ai-dev-kit").join(category);
     fs::create_dir_all(&staging_root)?;
@@ -1038,26 +1153,104 @@ fn create_host_staging_dir(tool: &ToolDefinition, category: &str) -> Result<Path
     Ok(staging)
 }
 
+fn host_warm_npm_staging_dir(tool: &ToolDefinition) -> Result<PathBuf, AppError> {
+    let staging = env::temp_dir()
+        .join("portable-ai-dev-kit")
+        .join("npm-warm")
+        .join(&tool.id);
+    fs::create_dir_all(&staging)?;
+    Ok(staging)
+}
+
+fn fetch_npm_target_version(app: &AppState, registry: &str, package_spec: &str) -> Option<String> {
+    let node_root = app.path("apps/node");
+    let mut command = portable_npm_command(app).ok()?;
+    command
+        .arg("view")
+        .arg(package_spec)
+        .arg("version")
+        .arg("--registry")
+        .arg(registry)
+        .arg("--fetch-retries")
+        .arg("1")
+        .arg("--fetch-timeout")
+        .arg("10000");
+    apply_portable_env(app, &mut command);
+    let local_cache = env::temp_dir()
+        .join("portable-ai-dev-kit")
+        .join("npm-cache");
+    let _ = fs::create_dir_all(&local_cache);
+    command.env("NPM_CONFIG_CACHE", display_path(&local_cache));
+    prepend_path(&mut command, &node_root);
+
+    let output = run_command_with_timeout(command, std::time::Duration::from_secs(15))?;
+    if !output.status.success() {
+        return None;
+    }
+    let version = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .last()
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    if version.is_empty() || version.contains(char::is_whitespace) {
+        None
+    } else {
+        Some(version)
+    }
+}
+
+fn npm_update_spec(spec: &str) -> String {
+    let trimmed = spec.trim();
+    if let Some(rest) = trimmed.strip_prefix('@') {
+        if let Some(slash) = rest.find('/') {
+            if rest[slash + 1..].contains('@') {
+                return trimmed.to_string();
+            }
+            return format!("{}@latest", trimmed);
+        }
+    }
+    if trimmed.contains('@') {
+        trimmed.to_string()
+    } else {
+        format!("{}@latest", trimmed)
+    }
+}
+
 fn install_npm_tool_to_staging(
     app: &AppState,
     settings: &Settings,
     tool: &ToolDefinition,
     timeout: std::time::Duration,
-) -> Result<PathBuf, AppError> {
+    is_update: bool,
+) -> Result<(PathBuf, bool), AppError> {
     let node_root = app.path("apps/node");
     validate_portable_npm(app).map_err(AppError::Message)?;
     let package_name = tool
         .package_name
         .as_ref()
         .ok_or_else(|| AppError::Message(format!("{} 未配置 npm 包", tool.name)))?;
+    let install_spec = if is_update {
+        npm_update_spec(package_name)
+    } else {
+        package_name.clone()
+    };
     let registry = resolve_registry(app, settings)?;
 
-    // Stage on the LOCAL drive (env::temp_dir()), not on the portable drive.
-    let staging = create_host_staging_dir(tool, "npm-staging")?;
-    fs::write(
-        staging.join("package.json"),
-        "{\"name\":\"portable-ai-tool\",\"private\":true}\n",
-    )?;
+    // Reuse a warm local SSD staging tree for updates so npm only updates
+    // changed dependencies instead of unpacking the entire tree from scratch.
+    let (staging, keep_warm) = if is_update {
+        (host_warm_npm_staging_dir(tool)?, true)
+    } else {
+        (create_host_staging_dir(tool, "npm-staging")?, false)
+    };
+    let pkg_json_path = staging.join("package.json");
+    if !pkg_json_path.exists() {
+        fs::write(
+            &pkg_json_path,
+            "{\"name\":\"portable-ai-tool\",\"private\":true}\n",
+        )?;
+    }
 
     // Local npm cache so cache reads/writes never hit the slow drive.
     let local_cache = env::temp_dir()
@@ -1070,9 +1263,18 @@ fn install_npm_tool_to_staging(
         .arg("install")
         .arg("--prefix")
         .arg(display_path(&staging))
-        .arg(package_name)
+        .arg(&install_spec)
         .arg("--no-fund")
         .arg("--no-audit")
+        .arg("--prefer-offline")
+        .arg("--fetch-retries")
+        .arg("1")
+        .arg("--fetch-timeout")
+        .arg("30000")
+        .arg("--fetch-retry-mintimeout")
+        .arg("1000")
+        .arg("--fetch-retry-maxtimeout")
+        .arg("5000")
         .arg("--registry")
         .arg(&registry)
         .current_dir(display_path(&staging));
@@ -1080,27 +1282,18 @@ fn install_npm_tool_to_staging(
     // Override the cache to the LOCAL drive (apply_portable_env set it to the
     // portable drive's cache/npm). Set AFTER apply_portable_env so we win.
     command.env("NPM_CONFIG_CACHE", display_path(&local_cache));
+    // Note: packages like `@openai/codex` deliver their platform binary via
+    // optionalDependencies (`@openai/codex-win32-x64`), so only omit optionals
+    // for packages known not to rely on them.
     if package_name.starts_with("@earendil-works/pi-coding-agent") {
-        command.args([
-            "--omit=optional",
-            "--ignore-scripts",
-            "--prefer-offline",
-            "--fetch-retries",
-            "1",
-            "--fetch-timeout",
-            "30000",
-            "--fetch-retry-mintimeout",
-            "1000",
-            "--fetch-retry-maxtimeout",
-            "5000",
-        ]);
+        command.args(["--omit=optional", "--ignore-scripts"]);
     }
     prepend_path(&mut command, &node_root);
 
     let output = match run_command_with_timeout(command, timeout) {
         Some(output) => output,
         None => {
-            let _ = fs::remove_dir_all(&staging);
+            let _ = remove_dir_all_retry(&staging);
             return Err(AppError::Message(format!(
                 "{} 安装超时，请检查网络或 npm 源后重试。",
                 tool.name
@@ -1109,35 +1302,22 @@ fn install_npm_tool_to_staging(
     };
     let combined = command_output(&output);
     if !output.status.success() {
-        let _ = fs::remove_dir_all(&staging);
+        let _ = remove_dir_all_retry(&staging);
         return Err(AppError::Message(format!(
             "{} 安装失败\n{}",
             tool.name, combined
         )));
     }
 
-    // Sanity: confirm the package actually materialized.
-    let bin_name = tool
-        .package_name
-        .as_deref()
-        .and_then(|p| {
-            p.split('@').next().map(|scope| {
-                // package_name may be "@scope/name@latest" or "name@latest"
-                let trimmed = scope.trim_start_matches('@');
-                trimmed.rsplit('/').next().unwrap_or(trimmed).to_string()
-            })
-        })
-        .unwrap_or_default();
     if !staging.join("node_modules").exists() {
-        let _ = fs::remove_dir_all(&staging);
+        let _ = remove_dir_all_retry(&staging);
         return Err(AppError::Message(format!(
             "{} 安装后未生成 node_modules\n{}",
             tool.name, combined
         )));
     }
-    let _ = bin_name; // only used for the existence check above if you wish to extend
 
-    Ok(staging)
+    Ok((staging, keep_warm))
 }
 
 /// Read an npm package's declared `bin` field instead of inferring a command
@@ -1265,6 +1445,17 @@ fn verify_tool_at_root(
     root: &Path,
     timeout: std::time::Duration,
 ) -> Result<String, AppError> {
+    verify_tool_at_root_with_options(app, tool, root, timeout, true, None)
+}
+
+fn verify_tool_at_root_with_options(
+    app: &AppState,
+    tool: &ToolDefinition,
+    root: &Path,
+    timeout: std::time::Duration,
+    disable_auto_update: bool,
+    registry: Option<&str>,
+) -> Result<String, AppError> {
     let command = tool
         .version_command
         .first()
@@ -1282,6 +1473,20 @@ fn verify_tool_at_root(
     probe.args(tool.version_command.iter().skip(1));
     probe.current_dir(root);
     apply_portable_env(app, &mut probe);
+    // Always suppress background auto-updaters during verification probes.
+    probe
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
+        .env("PORTABLE_AI_DISABLE_BG_UPDATE", "1");
+    if disable_auto_update {
+        probe.env("PORTABLE_AI_DISABLE_AUTO_UPDATE", "1");
+    }
+    if let Some(reg) = registry {
+        probe.env("NPM_CONFIG_REGISTRY", reg);
+    }
+    if freebuff_family_package(tool).is_some() {
+        let bin_cache = display_path(&host_run_cache_dir(&format!("{}-bin", tool.id)));
+        probe.env("PORTABLE_AI_BIN_CACHE_DIR", bin_cache);
+    }
     // When probing a host SSD run-cache (outside the kit root), keep TEMP on
     // the host drive — Bun standalones are sensitive to slow/removable temp.
     if !root.starts_with(&app.root) {
@@ -1365,17 +1570,27 @@ fn swap_staged_install_into_place(
         )));
     }
 
+    let had_existing = destination.exists();
+
+    // Cross-volume update (e.g. host SSD staging -> USB portable drive) when an
+    // existing tree is already present: perform an incremental diff-sync with a
+    // minimal diff-backup instead of renaming the entire destination out and
+    // rewriting/deleting hundreds of unchanged files on slow flash storage.
+    if had_existing && !same_volume(staging, &destination) {
+        return incremental_sync_with_backup(staging, &destination, &backup)
+            .map_err(|error| rollback_install_error(app, tool, error));
+    }
+
     // Preserve current install as rollback target. Rename (not copy) so this
     // is cheap even on a slow drive.
-    let had_existing = destination.exists();
     if had_existing {
         fs::rename(&destination, &backup)?;
     }
 
     if let Err(error) = fs::rename(staging, &destination) {
         // Cross-device rename (os error 17): staging is on local SSD but
-        // destination is on the portable USB drive. Fall back to recursive
-        // copy instead of failing the entire install. Leave staging in place
+        // destination is on the portable USB drive (fresh install). Fall back
+        // to copy instead of failing the entire install. Leave staging in place
         // for optional host run-cache promotion.
         if error.kind() == io::ErrorKind::CrossesDevices {
             #[cfg(target_os = "windows")]
@@ -1398,12 +1613,175 @@ fn swap_staged_install_into_place(
     Ok(())
 }
 
+fn same_volume(a: &Path, b: &Path) -> bool {
+    let a_str = display_path(a);
+    let b_str = display_path(b);
+    let prefix = |s: &str| -> Option<String> {
+        match Path::new(s).components().next()? {
+            Component::Prefix(p) => Some(p.as_os_str().to_string_lossy().to_ascii_lowercase()),
+            Component::RootDir => Some("/".to_string()),
+            _ => None,
+        }
+    };
+    match (prefix(&a_str), prefix(&b_str)) {
+        (Some(pa), Some(pb)) => pa == pb,
+        _ => false,
+    }
+}
+
+fn collect_relative_files(
+    root: &Path,
+    current: &Path,
+    out: &mut BTreeMap<PathBuf, PathBuf>,
+) -> Result<(), AppError> {
+    operations::check()?;
+    for entry in fs::read_dir(current)? {
+        let entry = entry?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            collect_relative_files(root, &path, out)?;
+        } else if file_type.is_file() {
+            if let Ok(rel) = path.strip_prefix(root) {
+                out.insert(rel.to_path_buf(), path);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn files_are_identical(a: &Path, b: &Path) -> io::Result<bool> {
+    let meta_a = fs::metadata(a)?;
+    let meta_b = fs::metadata(b)?;
+    if meta_a.len() != meta_b.len() {
+        return Ok(false);
+    }
+    let mut file_a = fs::File::open(a)?;
+    let mut file_b = fs::File::open(b)?;
+    let mut buf_a = [0u8; 64 * 1024];
+    let mut buf_b = [0u8; 64 * 1024];
+    loop {
+        let n_a = file_a.read(&mut buf_a)?;
+        if n_a == 0 {
+            return Ok(true);
+        }
+        let mut read_b = 0;
+        while read_b < n_a {
+            let n_b = file_b.read(&mut buf_b[read_b..n_a])?;
+            if n_b == 0 {
+                return Ok(false);
+            }
+            read_b += n_b;
+        }
+        if buf_a[..n_a] != buf_b[..n_a] {
+            return Ok(false);
+        }
+    }
+}
+
+fn move_to_backup(source: &Path, backup_file: &Path) -> Result<(), AppError> {
+    if let Some(parent) = backup_file.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if fs::rename(source, backup_file).is_err() {
+        fs::copy(source, backup_file)?;
+        fs::remove_file(source)?;
+    }
+    Ok(())
+}
+
+fn prune_empty_dirs(dir: &Path, root: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            prune_empty_dirs(&path, root);
+        }
+    }
+    if dir != root {
+        let _ = fs::remove_dir(dir);
+    }
+}
+
+fn incremental_sync_with_backup(
+    staging: &Path,
+    destination: &Path,
+    backup: &Path,
+) -> Result<(), AppError> {
+    operations::check()?;
+    let mut staging_files = BTreeMap::new();
+    collect_relative_files(staging, staging, &mut staging_files)?;
+
+    let mut dest_files = BTreeMap::new();
+    if destination.exists() {
+        collect_relative_files(destination, destination, &mut dest_files)?;
+    }
+
+    fs::create_dir_all(backup)?;
+    fs::write(backup.join(DIFF_BACKUP_MARKER), "v1\n")?;
+    let backup_files_root = backup.join("files");
+    let mut added_files: Vec<String> = Vec::new();
+
+    let flush_added = |added: &[String]| {
+        if !added.is_empty() {
+            let _ = fs::write(backup.join(DIFF_BACKUP_ADDED_FILE), added.join("\n"));
+        }
+    };
+
+    let sync_result: Result<(), AppError> = (|| {
+        // 1. Move removed files from destination into backup (instant rename on same drive).
+        for (rel, dest_path) in &dest_files {
+            operations::check()?;
+            if !staging_files.contains_key(rel) {
+                move_to_backup(dest_path, &backup_files_root.join(rel))?;
+            }
+        }
+
+        // 2. Copy only new or modified files from staging into destination.
+        for (rel, staging_path) in &staging_files {
+            operations::check()?;
+            let dest_path = destination.join(rel);
+            if dest_files.contains_key(rel) {
+                if files_are_identical(staging_path, &dest_path).unwrap_or(false) {
+                    continue;
+                }
+                move_to_backup(&dest_path, &backup_files_root.join(rel))?;
+            } else {
+                added_files.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+            if let Some(parent) = dest_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(staging_path, &dest_path)?;
+        }
+
+        prune_empty_dirs(destination, destination);
+        Ok(())
+    })();
+
+    flush_added(&added_files);
+    sync_result
+}
+
 #[cfg(target_os = "windows")]
 fn copy_with_robocopy(source: &Path, destination: &Path) -> Result<(), AppError> {
     let mut command = Command::new("robocopy.exe");
-    command.arg(source).arg(destination).args([
-        "/MIR", "/MT:4", "/J", "/R:2", "/W:1", "/NDL", "/NFL", "/NJH", "/NJS",
-    ]);
+    // `AppState` roots come from current_exe(), which carries the `\\?\`
+    // extended prefix on Windows. robocopy misparses that prefix on USB
+    // volumes (error 53), so always pass plain drive/UNC paths.
+    // Omit `/J` (unbuffered I/O) because it severely penalizes small-file
+    // writes on USB flash drives; add `/FFT` for FAT32/exFAT 2s mtime accuracy.
+    command
+        .arg(display_path(source))
+        .arg(display_path(destination))
+        .args([
+            "/MIR", "/FFT", "/MT:8", "/R:2", "/W:1", "/NDL", "/NFL", "/NJH", "/NJS",
+        ]);
     let output = run_command_with_timeout(command, EXPAND_TIMEOUT).ok_or_else(|| {
         operations::check()
             .err()
@@ -1486,6 +1864,45 @@ fn commit_install_with_cache(
 fn rollback_staged_install(app: &AppState, tool: &ToolDefinition) -> Result<(), AppError> {
     let destination = app.path(&tool.base_path);
     let backup = app.path(&format!("cache/extract/{}-backup", tool.id));
+    if backup.join(DIFF_BACKUP_MARKER).exists() {
+        let added_path = backup.join(DIFF_BACKUP_ADDED_FILE);
+        if let Ok(content) = fs::read_to_string(&added_path) {
+            for line in content.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                let target = destination.join(line.replace('/', "\\"));
+                if target.exists() {
+                    let _ = fs::remove_file(&target);
+                }
+            }
+        }
+        let backup_files_root = backup.join("files");
+        if backup_files_root.exists() {
+            let mut backed_up = BTreeMap::new();
+            collect_relative_files(&backup_files_root, &backup_files_root, &mut backed_up)?;
+            for (rel, src) in backed_up {
+                let target = destination.join(&rel);
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                if target.exists() {
+                    let _ = fs::remove_file(&target);
+                }
+                if fs::rename(&src, &target).is_err() {
+                    fs::copy(&src, &target)?;
+                }
+            }
+        }
+        if destination.exists() {
+            prune_empty_dirs(&destination, &destination);
+        }
+        remove_dir_all_retry(&backup).map_err(|error| {
+            AppError::Message(format!(
+                "已恢复旧版本，但清理差异备份失败：{}（{}）",
+                error,
+                display_path(&backup)
+            ))
+        })?;
+        return Ok(());
+    }
     if destination.exists() {
         remove_dir_all_retry(&destination).map_err(|error| {
             AppError::Message(format!(
@@ -1613,15 +2030,261 @@ fn unregister_local_run_tool(app: &AppState, tool_id: &str) {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PortableBundleMeta {
+    version: String,
+    package_name: Option<String>,
+    file_count: usize,
+    archive_size: u64,
+    #[serde(default)]
+    bin_paths: Vec<String>,
+}
+
+fn load_portable_bundle_meta(base: &Path) -> Option<PortableBundleMeta> {
+    let archive_path = base.join(PORTABLE_BUNDLE_ARCHIVE);
+    let meta_path = base.join(PORTABLE_BUNDLE_META);
+    if !archive_path.is_file() || !meta_path.is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(meta_path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn bundle_stamp(meta: &PortableBundleMeta) -> String {
+    format!("bundle:{}:{}", meta.version, meta.archive_size)
+}
+
+fn count_files_up_to(dir: &Path, limit: usize) -> usize {
+    let mut count = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file() {
+                count += 1;
+                if count >= limit {
+                    return count;
+                }
+            }
+        }
+    }
+    count
+}
+
+fn pack_directory_to_tar_gz(source: &Path, archive: &Path) -> Result<(), AppError> {
+    operations::check()?;
+    if let Some(parent) = archive.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut tar = Command::new("tar.exe");
+    tar.arg("-czf")
+        .arg(display_path(archive))
+        .arg("-C")
+        .arg(display_path(source))
+        .arg(".");
+    let output = run_command_with_timeout(tar, EXPAND_TIMEOUT).ok_or_else(|| {
+        operations::check()
+            .err()
+            .unwrap_or_else(|| AppError::Message("归档打包超时或已取消".to_string()))
+    })?;
+    if !output.status.success() {
+        let _ = fs::remove_file(archive);
+        return Err(AppError::Message(format!(
+            "单包归档打包失败：{}",
+            command_output(&output)
+        )));
+    }
+    Ok(())
+}
+
+fn extract_tar_gz_to_directory(archive: &Path, destination: &Path) -> Result<(), AppError> {
+    operations::check()?;
+    fs::create_dir_all(destination)?;
+    let mut tar = Command::new("tar.exe");
+    tar.arg("-xzf")
+        .arg(display_path(archive))
+        .arg("-C")
+        .arg(display_path(destination));
+    let output = run_command_with_timeout(tar, EXPAND_TIMEOUT).ok_or_else(|| {
+        operations::check()
+            .err()
+            .unwrap_or_else(|| AppError::Message("单包归档解压超时或已取消".to_string()))
+    })?;
+    let ok = output.status.success()
+        || (tar_output_only_has_timestamp_warnings(&output)
+            && directory_has_entries(destination).unwrap_or(false));
+    if !ok {
+        return Err(AppError::Message(format!(
+            "单包归档解压失败：{}",
+            command_output(&output)
+        )));
+    }
+    Ok(())
+}
+
+fn deploy_npm_as_portable_bundle(
+    app: &AppState,
+    tool: &ToolDefinition,
+    staging: &Path,
+    keep_warm: bool,
+    package_name: &str,
+    is_update: bool,
+    mut combined: String,
+) -> Result<ToolCommandResult, AppError> {
+    operations::check()?;
+    let backup = app.path(&format!("cache/extract/{}-backup", tool.id));
+    if backup.exists() {
+        return Err(AppError::Message(format!(
+            "{} 存在尚未处理的安装备份：{}；请先恢复或确认该备份后再重试安装。",
+            tool.name,
+            display_path(&backup)
+        )));
+    }
+
+    let unique = OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| "t".to_string())
+        .replace(':', "-");
+    let tmp_archive = env::temp_dir()
+        .join("portable-ai-dev-kit")
+        .join("bundle-tmp")
+        .join(format!("{}-{}.tar.gz", tool.id, unique));
+    pack_directory_to_tar_gz(staging, &tmp_archive)?;
+
+    let archive_size = fs::metadata(&tmp_archive)?.len();
+    let version = portable_npm_package_version_from_path(staging, tool)
+        .unwrap_or_else(|| "unknown".to_string());
+    let file_count = count_files_up_to(staging, usize::MAX);
+    let meta = PortableBundleMeta {
+        version: version.clone(),
+        package_name: tool.package_name.clone(),
+        file_count,
+        archive_size,
+        bin_paths: tool.bin_paths.clone(),
+    };
+    let stamp = bundle_stamp(&meta);
+
+    // Sync local SSD run-cache directly on the host SSD (never re-reading USB).
+    let cache = host_run_cache_dir(&tool.id);
+    if let Some(parent) = cache.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if !keep_warm {
+        if cache.exists() {
+            remove_dir_all_retry(&cache)?;
+        }
+        if fs::rename(staging, &cache).is_err() {
+            #[cfg(target_os = "windows")]
+            copy_with_robocopy(staging, &cache)?;
+            #[cfg(not(target_os = "windows"))]
+            copy_dir_all(staging, &cache)?;
+            let _ = remove_dir_all_retry(staging);
+        }
+    } else {
+        #[cfg(target_os = "windows")]
+        copy_with_robocopy(staging, &cache)?;
+        #[cfg(not(target_os = "windows"))]
+        {
+            if cache.exists() {
+                remove_dir_all_retry(&cache)?;
+            }
+            copy_dir_all(staging, &cache)?;
+        }
+    }
+    write_run_cache_stamp(&cache, &stamp)?;
+
+    // Verify the hydrated SSD run-cache before touching the portable drive.
+    if let Err(error) = verify_tool_at_root(app, tool, &cache, POST_DEPLOY_VERIFY_TIMEOUT) {
+        let _ = fs::remove_file(&tmp_archive);
+        return Err(error);
+    }
+
+    // Commit boundary: write ONLY 2 sequential files to the portable drive.
+    operations::begin_commit()?;
+    let destination = app.path(&tool.base_path);
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if destination.exists() && load_portable_bundle_meta(&destination).is_none() {
+        // Migrating an old loose-file tree (e.g. 16k files) to bundle mode:
+        // move it aside with an instant O(1) rename instead of blocking 15+ min
+        // deleting thousands of files synchronously on slow flash storage.
+        let legacy_dir = app.path(&format!("cache/extract/_legacy-{}-{}", tool.id, unique));
+        if let Some(parent) = legacy_dir.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::rename(&destination, &legacy_dir)?;
+    }
+    fs::create_dir_all(&destination)?;
+
+    let final_archive = destination.join(PORTABLE_BUNDLE_ARCHIVE);
+    let final_archive_tmp = destination.join(format!("{}.tmp", PORTABLE_BUNDLE_ARCHIVE));
+    fs::copy(&tmp_archive, &final_archive_tmp)?;
+    fs::rename(&final_archive_tmp, &final_archive)?;
+    let _ = fs::remove_file(&tmp_archive);
+
+    let final_meta = destination.join(PORTABLE_BUNDLE_META);
+    let final_meta_tmp = destination.join(format!("{}.tmp", PORTABLE_BUNDLE_META));
+    fs::write(&final_meta_tmp, serde_json::to_string_pretty(&meta)?)?;
+    fs::rename(&final_meta_tmp, &final_meta)?;
+
+    register_local_run_tool(app, tool)?;
+    persist_custom_tool_definition(app, tool)?;
+
+    let bundle_note = format!(
+        "{} 已切换为单包归档模式（{} 个文件打包为 {:.1} MB 单文件）并启用本机 SSD 运行缓存：{}",
+        tool.name,
+        file_count,
+        archive_size as f64 / (1024.0 * 1024.0),
+        display_path(&cache)
+    );
+    if !combined.is_empty() {
+        combined.push('\n');
+    }
+    combined.push_str(&bundle_note);
+
+    persist_action_state(app, tool, true, Some(package_name.to_string()), &combined)?;
+    Ok(ToolCommandResult {
+        tool_id: tool.id.clone(),
+        action: if is_update { "update" } else { "install" }.to_string(),
+        success: true,
+        message: if is_update {
+            format!("{} 已更新（单包归档 + SSD 缓存模式）", tool.name)
+        } else {
+            format!("{} 已安装（单包归档 + SSD 缓存模式）", tool.name)
+        },
+        output: combined,
+    })
+}
+
 fn is_local_run_tool(app: &AppState, tool_id: &str) -> bool {
     load_local_run_registry(app).tools.contains_key(tool_id)
 }
 
+fn is_local_run_tool_def(app: &AppState, tool: &ToolDefinition) -> bool {
+    is_local_run_tool(app, &tool.id)
+        || load_portable_bundle_meta(&app.path(&tool.base_path)).is_some()
+}
+
 fn portable_npm_package_version(app: &AppState, tool: &ToolDefinition) -> Option<String> {
+    let base = app.path(&tool.base_path);
+    if let Some(meta) = load_portable_bundle_meta(&base) {
+        return Some(meta.version);
+    }
     let package_spec = tool.package_name.as_ref()?;
     let package_name = npm_package_name(package_spec).ok()?;
-    let package_json = app
-        .path(&tool.base_path)
+    let package_json = base
         .join("node_modules")
         .join(package_name)
         .join("package.json");
@@ -1712,15 +2375,46 @@ fn prepare_local_run_cache(
 }
 
 /// Ensure a registered local-run tool has a warm host cache matching the
-/// portable package version. Rehydrates from the portable tree when stale.
+/// portable package version. Rehydrates from the portable bundle or tree when stale.
 fn ensure_local_run_cache(app: &AppState, tool: &ToolDefinition) -> Result<PathBuf, AppError> {
     let cache = host_run_cache_dir(&tool.id);
-    let wanted = portable_npm_package_version(app, tool).unwrap_or_else(|| "unknown".into());
+    let base = app.path(&tool.base_path);
     let entry_ok = tool
         .bin_paths
         .first()
         .map(|rel| cache.join(rel.replace('/', "\\")).is_file())
         .unwrap_or(false);
+
+    if let Some(meta) = load_portable_bundle_meta(&base) {
+        let wanted = bundle_stamp(&meta);
+        if cache.exists()
+            && entry_ok
+            && read_run_cache_stamp(&cache).as_deref() == Some(wanted.as_str())
+        {
+            return Ok(cache);
+        }
+        let unique = OffsetDateTime::now_utc()
+            .format(&Rfc3339)
+            .unwrap_or_else(|_| "t".to_string())
+            .replace(':', "-");
+        let tmp_cache = host_run_cache_root().join(format!("{}.hydrate-{}", tool.id, unique));
+        if let Some(parent) = tmp_cache.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let archive = base.join(PORTABLE_BUNDLE_ARCHIVE);
+        if let Err(error) = extract_tar_gz_to_directory(&archive, &tmp_cache) {
+            let _ = remove_dir_all_retry(&tmp_cache);
+            return Err(error);
+        }
+        if cache.exists() {
+            remove_dir_all_retry(&cache)?;
+        }
+        fs::rename(&tmp_cache, &cache)?;
+        write_run_cache_stamp(&cache, &wanted)?;
+        return Ok(cache);
+    }
+
+    let wanted = portable_npm_package_version(app, tool).unwrap_or_else(|| "unknown".into());
     if cache.exists()
         && entry_ok
         && read_run_cache_stamp(&cache).as_deref() == Some(wanted.as_str())
@@ -1731,7 +2425,7 @@ fn ensure_local_run_cache(app: &AppState, tool: &ToolDefinition) -> Result<PathB
 }
 
 fn resolve_tool_root(app: &AppState, tool: &ToolDefinition) -> PathBuf {
-    if is_local_run_tool(app, &tool.id) {
+    if is_local_run_tool_def(app, tool) {
         match ensure_local_run_cache(app, tool) {
             Ok(cache) => cache,
             Err(_) => app.path(&tool.base_path),
@@ -1823,15 +2517,164 @@ fn validate_portable_npm(app: &AppState) -> Result<String, String> {
     ))
 }
 
+fn freebuff_family_package(tool: &ToolDefinition) -> Option<&'static str> {
+    let spec = tool.package_name.as_deref()?;
+    let pkg = npm_package_name(spec).ok()?;
+    match pkg.as_str() {
+        "freebuff" => Some("freebuff"),
+        "codebuff" => Some("codebuff"),
+        _ => None,
+    }
+}
+
+fn patch_freebuff_launcher_at_root(
+    root: &Path,
+    package_name: &str,
+) -> Result<Option<String>, AppError> {
+    let pkg_dir = root.join("node_modules").join(package_name);
+    let launcher_path = pkg_dir.join("launcher.js");
+    if launcher_path.is_file() {
+        return patch_freebuff_launcher_file(&launcher_path, package_name);
+    }
+    let index_path = pkg_dir.join("index.js");
+    if index_path.is_file() {
+        return patch_freebuff_index_file(&index_path);
+    }
+    Ok(None)
+}
+
+fn patch_freebuff_launcher_file(
+    launcher_path: &Path,
+    package_name: &str,
+) -> Result<Option<String>, AppError> {
+    let mut raw = fs::read_to_string(launcher_path)?;
+    let had_crlf = raw.contains("\r\n");
+    if had_crlf {
+        raw = raw.replace("\r\n", "\n");
+    }
+    let mut notes = Vec::new();
+    let mut modified = false;
+
+    if raw.contains("Portable AI Dev Kit launcher patch") {
+        notes.push(format!("{} launcher patch already present", package_name));
+    } else {
+        if raw.contains("requestTimeout: 20000,") {
+            raw = raw.replacen("requestTimeout: 20000,", "requestTimeout: 300000,", 1);
+            modified = true;
+            notes.push("requestTimeout patched to 300000ms".to_string());
+        }
+        if raw.contains("downloadRequestTimeout: 120000,") {
+            raw = raw.replacen(
+                "downloadRequestTimeout: 120000,",
+                "downloadRequestTimeout: 300000,",
+                1,
+            );
+            modified = true;
+            notes.push("downloadRequestTimeout patched to 300000ms".to_string());
+        }
+
+        let registry_origin_anchor = "const NPM_REGISTRY_ORIGIN = 'https://registry.npmjs.org'";
+        if raw.contains(registry_origin_anchor) {
+            raw = raw.replacen(
+                registry_origin_anchor,
+                "const NPM_REGISTRY_ORIGIN = (process.env.NPM_CONFIG_REGISTRY || 'https://registry.npmjs.org').replace(/\\/+$/, '')",
+                1,
+            );
+            modified = true;
+            notes.push("registry origin mirror respected".to_string());
+        }
+
+        let registry_anchor = "`https://registry.npmjs.org/${packageName}/latest`";
+        if raw.contains(registry_anchor) {
+            raw = raw.replacen(
+                registry_anchor,
+                "`${(process.env.NPM_CONFIG_REGISTRY || 'https://registry.npmjs.org').replace(/\\/+$/, '')}/${packageName}/latest`",
+                1,
+            );
+            modified = true;
+            notes.push("registry mirror respected".to_string());
+        }
+
+        let ensure_anchor = "async function ensureBinaryReady() {\n    const currentVersion = getCurrentVersion()\n";
+        let ensure_replacement = "async function ensureBinaryReady() {\n    // Portable AI Dev Kit launcher patch: skip blocking startup download when a binary is already present\n    if (process.env.PORTABLE_AI_DISABLE_AUTO_UPDATE === '1' && fs.existsSync(CONFIG.binaryPath)) {\n      return\n    }\n    const currentVersion = getCurrentVersion()\n";
+        if raw.contains(ensure_anchor) {
+            raw = raw.replacen(ensure_anchor, ensure_replacement, 1);
+            modified = true;
+            notes.push("ensureBinaryReady startup guard patched".to_string());
+        }
+
+        let bg_anchor =
+            "    setTimeout(() => {\n      checkForUpdates(child, exitListener)\n    }, 100)";
+        let bg_replacement = "    // Portable AI Dev Kit disable background update\n    if (process.env.PORTABLE_AI_DISABLE_AUTO_UPDATE !== '1' && process.env.PORTABLE_AI_DISABLE_BG_UPDATE !== '1') {\n      setTimeout(() => {\n        checkForUpdates(child, exitListener)\n      }, 100)\n    }";
+        if raw.contains(bg_anchor) {
+            raw = raw.replacen(bg_anchor, bg_replacement, 1);
+            modified = true;
+            notes.push("background checkForUpdates guard patched".to_string());
+        }
+
+        let spawn_anchor = "      child = spawn(CONFIG.binaryPath, process.argv.slice(2), {";
+        let spawn_replacement = r#"      // Portable AI Dev Kit local binary cache
+      let portableExecPath = CONFIG.binaryPath
+      const portableCacheDir = process.env.PORTABLE_AI_BIN_CACHE_DIR
+      if (portableCacheDir && fs.existsSync(CONFIG.binaryPath)) {
+        try {
+          fs.mkdirSync(portableCacheDir, { recursive: true })
+          const stat = fs.statSync(CONFIG.binaryPath)
+          const stamp = `${getCurrentVersion() || 'unknown'}:${stat.size}:${Math.floor(stat.mtimeMs)}`
+          const stampFile = path.join(portableCacheDir, '.portable-bin-stamp')
+          const cachedBin = path.join(portableCacheDir, CONFIG.binaryName)
+          const prevStamp = fs.existsSync(stampFile) ? fs.readFileSync(stampFile, 'utf8').trim() : ''
+          if (prevStamp !== stamp || !fs.existsSync(cachedBin)) {
+            fs.copyFileSync(CONFIG.binaryPath, cachedBin)
+            const srcWasm = path.join(path.dirname(CONFIG.binaryPath), 'tree-sitter.wasm')
+            if (fs.existsSync(srcWasm)) {
+              fs.copyFileSync(srcWasm, path.join(portableCacheDir, 'tree-sitter.wasm'))
+            }
+            fs.writeFileSync(stampFile, stamp)
+          }
+          portableExecPath = cachedBin
+        } catch {}
+      }
+      child = spawn(portableExecPath, process.argv.slice(2), {"#;
+        if raw.contains(spawn_anchor) {
+            raw = raw.replacen(spawn_anchor, spawn_replacement, 1);
+            modified = true;
+            notes.push("local SSD binary cache patched".to_string());
+        }
+
+        if !modified {
+            notes.push(format!(
+                "{} launcher.js 结构变化，跳过自动补丁",
+                package_name
+            ));
+        }
+    }
+
+    if modified {
+        if had_crlf {
+            raw = raw.replace('\n', "\r\n");
+        }
+        fs::write(launcher_path, raw)?;
+    }
+
+    Ok(Some(format!(
+        "{}: {}",
+        notes.join("; "),
+        display_path(launcher_path),
+    )))
+}
+
+#[cfg(test)]
 fn patch_freebuff_index(app: &AppState, tool: &ToolDefinition) -> Result<Option<String>, AppError> {
-    let index_path = app
-        .path(&tool.base_path)
-        .join("node_modules/freebuff/index.js");
+    patch_freebuff_launcher_at_root(&app.path(&tool.base_path), "freebuff")
+}
+
+fn patch_freebuff_index_file(index_path: &Path) -> Result<Option<String>, AppError> {
     if !index_path.exists() {
         return Ok(None);
     }
 
-    let mut raw = fs::read_to_string(&index_path)?;
+    let mut raw = fs::read_to_string(index_path)?;
     let mut notes = Vec::new();
 
     if raw.contains("Portable AI Dev Kit stream patch") {
@@ -1847,15 +2690,14 @@ fn patch_freebuff_index(app: &AppState, tool: &ToolDefinition) -> Result<Option<
             notes.push("freebuff requestTimeout patched to 300000ms".to_string());
         }
 
-        let start = raw
-            .find("  res.on('data', (chunk) => {")
-            .ok_or_else(|| AppError::Message("无法定位 freebuff 下载进度代码".to_string()))?;
-        let end_marker =
-            "\n\n  const tempBinaryPath = path.join(CONFIG.tempDownloadDir, CONFIG.binaryName)";
-        let end = raw[start..]
-            .find(end_marker)
-            .map(|offset| start + offset)
-            .ok_or_else(|| AppError::Message("无法定位 freebuff 解压后续代码".to_string()))?;
+        // Newer freebuff releases rewrote the download pipeline, so the old
+        // anchors may be gone. Skip the patch instead of failing the update.
+        let start = raw.find("  res.on('data', (chunk) => {");
+        let stream_section = start.and_then(|s| {
+            let end_marker =
+                "\n\n  const tempBinaryPath = path.join(CONFIG.tempDownloadDir, CONFIG.binaryName)";
+            raw[s..].find(end_marker).map(|offset| (s, s + offset))
+        });
 
         let replacement = r#"  const ProgressTransform = require('stream').Transform
   const progress = new ProgressTransform({
@@ -1898,12 +2740,16 @@ fn patch_freebuff_index(app: &AppState, tool: &ToolDefinition) -> Result<Option<
     res.pipe(progress).pipe(gunzip).pipe(extract)
   })"#;
 
-        let mut patched = String::with_capacity(raw.len() + replacement.len());
-        patched.push_str(&raw[..start]);
-        patched.push_str(replacement);
-        patched.push_str(&raw[end..]);
-        raw = patched;
-        notes.push("freebuff stream pipeline patched".to_string());
+        if let Some((start, end)) = stream_section {
+            let mut patched = String::with_capacity(raw.len() + replacement.len());
+            patched.push_str(&raw[..start]);
+            patched.push_str(replacement);
+            patched.push_str(&raw[end..]);
+            raw = patched;
+            notes.push("freebuff stream pipeline patched".to_string());
+        } else {
+            notes.push("freebuff 新版已重写下载代码，跳过流管道补丁".to_string());
+        }
     }
 
     if raw.contains("Portable AI Dev Kit update restart patch") {
@@ -1912,27 +2758,11 @@ fn patch_freebuff_index(app: &AppState, tool: &ToolDefinition) -> Result<Option<
         let function_marker = "async function checkForUpdates(runningProcess, exitListener) {\n";
         let insert_at = raw
             .find(function_marker)
-            .map(|offset| offset + function_marker.len())
-            .ok_or_else(|| AppError::Message("无法定位 freebuff 更新检查函数".to_string()))?;
-        raw.insert_str(insert_at, "  let portableUpdateKilledProcess = false\n");
-
+            .map(|offset| offset + function_marker.len());
         let kill_marker = "            runningProcess.kill('SIGKILL')\n";
-        let kill_at = raw
-            .find(kill_marker)
-            .ok_or_else(|| AppError::Message("无法定位 freebuff 强制停止代码".to_string()))?;
-        raw.insert_str(
-            kill_at + kill_marker.len(),
-            "            portableUpdateKilledProcess = true\n",
-        );
-
+        let kill_at = raw.find(kill_marker);
         let term_marker = "        runningProcess.kill('SIGTERM')\n";
-        let term_at = raw
-            .find(term_marker)
-            .ok_or_else(|| AppError::Message("无法定位 freebuff 停止代码".to_string()))?;
-        raw.insert_str(
-            term_at + term_marker.len(),
-            "          portableUpdateKilledProcess = true\n",
-        );
+        let term_at = raw.find(term_marker);
 
         let catch_marker = "  } catch (error) {\n    // Ignore update failures\n  }\n}";
         let catch_replacement = r#"  } catch (error) {
@@ -1962,22 +2792,52 @@ fn patch_freebuff_index(app: &AppState, tool: &ToolDefinition) -> Result<Option<
     }
   }
 }"#;
-        if !raw.contains(catch_marker) {
-            return Err(AppError::Message(
-                "无法替换 freebuff 更新失败处理代码".to_string(),
-            ));
+
+        // All-or-nothing: a half-applied patch would reference an undefined
+        // variable at runtime, so require every anchor before touching the file.
+        let anchors = match (insert_at, kill_at, term_at) {
+            (Some(insert_at), Some(kill_at), Some(term_at)) if raw.contains(catch_marker) => {
+                Some((insert_at, kill_at, term_at))
+            }
+            _ => None,
+        };
+        if let Some((insert_at, kill_at, term_at)) = anchors {
+            raw.insert_str(insert_at, "  let portableUpdateKilledProcess = false\n");
+            raw.insert_str(
+                kill_at + kill_marker.len(),
+                "            portableUpdateKilledProcess = true\n",
+            );
+            raw.insert_str(
+                term_at + term_marker.len(),
+                "          portableUpdateKilledProcess = true\n",
+            );
+            raw = raw.replacen(catch_marker, catch_replacement, 1);
+            notes.push("freebuff update restart patched".to_string());
+        } else {
+            notes.push("freebuff 新版已重写更新逻辑，跳过更新重启补丁".to_string());
         }
-        raw = raw.replacen(catch_marker, catch_replacement, 1);
-        notes.push("freebuff update restart patched".to_string());
     }
 
-    fs::write(&index_path, raw)?;
+    fs::write(index_path, raw)?;
 
     Ok(Some(format!(
         "{}: {}",
         notes.join("; "),
-        display_path(&index_path),
+        display_path(index_path),
     )))
+}
+
+fn archive_matches_installed_version(archive_name: &str, installed_version: &str) -> bool {
+    let lower_archive = archive_name.to_ascii_lowercase();
+    let tokens: Vec<&str> = installed_version
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+        .filter(|tok| tok.chars().any(|c| c.is_ascii_digit()) && tok.contains('.'))
+        .collect();
+    tokens.iter().any(|tok| {
+        let stripped = tok.trim_start_matches('v');
+        let core = stripped.split(".windows.").next().unwrap_or(stripped);
+        !core.is_empty() && lower_archive.contains(&core.to_ascii_lowercase())
+    })
 }
 
 fn install_archive_tool(
@@ -1985,6 +2845,7 @@ fn install_archive_tool(
     manifest: &Manifest,
     settings: &Settings,
     tool: &ToolDefinition,
+    is_update: bool,
 ) -> Result<ToolCommandResult, AppError> {
     let network = manifest
         .network_modes
@@ -2002,6 +2863,26 @@ fn install_archive_tool(
         .archive_name
         .as_ref()
         .ok_or_else(|| AppError::Message(format!("{} 未配置归档文件名", tool.name)))?;
+
+    if is_update {
+        if let Ok(ver_output) = verify_installed_tool(app, tool) {
+            let trimmed = ver_output.trim();
+            if archive_matches_installed_version(archive_name, trimmed) {
+                let output = format!(
+                    "当前已安装版本（{}）已匹配清单目标归档 {}，跳过重复解压。",
+                    trimmed, archive_name
+                );
+                persist_action_state(app, tool, true, Some(url.to_string()), &output)?;
+                return Ok(ToolCommandResult {
+                    tool_id: tool.id.clone(),
+                    action: "update".to_string(),
+                    success: true,
+                    message: format!("{} 已是目标版本（{}）", tool.name, trimmed),
+                    output,
+                });
+            }
+        }
+    }
     let download_path = app.path(&format!("cache/downloads/{}", archive_name));
     let staging = app.path(&format!("cache/extract/{}-staging", tool.id));
     fs::create_dir_all(download_path.parent().unwrap_or(&app.root))?;
@@ -2143,9 +3024,60 @@ fn install_archive_tool(
     })
 }
 
+fn try_native_antigravity_update(
+    app: &AppState,
+    tool: &ToolDefinition,
+    staging: &Path,
+) -> Option<Result<(bool, String, String), AppError>> {
+    let is_agy = tool.id == "antigravity"
+        || tool
+            .bin_paths
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case("agy.exe"));
+    if !is_agy {
+        return None;
+    }
+    let current_root = resolve_tool_root(app, tool);
+    let current_exe = current_root.join("agy.exe");
+    if !current_exe.is_file() {
+        return None;
+    }
+
+    let staged_exe = staging.join("agy.exe");
+    if fs::copy(&current_exe, &staged_exe).is_err() {
+        return None;
+    }
+
+    let before_ver = verify_tool_at_root(app, tool, staging, POST_DEPLOY_VERIFY_TIMEOUT)
+        .ok()
+        .map(|s| s.trim().to_string())?;
+
+    let mut update_cmd = Command::new(&staged_exe);
+    update_cmd.arg("update").current_dir(staging);
+    apply_portable_env(app, &mut update_cmd);
+    // Explicitly allow `agy.exe update` to run while keeping TEMP on local SSD.
+    update_cmd.env_remove("AGY_CLI_DISABLE_AUTO_UPDATE");
+    let host_temp = display_path(&env::temp_dir());
+    update_cmd.env("TEMP", &host_temp).env("TMP", &host_temp);
+    prepend_portable_paths(app, &mut update_cmd);
+
+    let output = run_command_with_timeout(update_cmd, SCRIPT_INSTALL_TIMEOUT)?;
+    if !output.status.success() {
+        return None;
+    }
+    let update_out = command_output(&output);
+    let after_ver = verify_tool_at_root(app, tool, staging, POST_DEPLOY_VERIFY_TIMEOUT)
+        .ok()
+        .map(|s| s.trim().to_string())?;
+
+    let already_latest = before_ver == after_ver;
+    Some(Ok((already_latest, after_ver, update_out)))
+}
+
 fn install_powershell_script_tool(
     app: &AppState,
     tool: &ToolDefinition,
+    is_update: bool,
 ) -> Result<ToolCommandResult, AppError> {
     let script_url = tool
         .install
@@ -2155,128 +3087,157 @@ fn install_powershell_script_tool(
     let staging = create_host_staging_dir(tool, "script-staging")?;
     let script_path = staging.join("install.ps1");
 
-    // Download the PowerShell script
-    let mut download = Command::new("powershell.exe");
-    download
-        .arg("-NoProfile")
-        .arg("-ExecutionPolicy")
-        .arg("Bypass")
-        .arg("-Command")
-        .arg(format!(
-            "$ProgressPreference = 'SilentlyContinue'; \
-             try {{ Invoke-WebRequest -Uri '{}' -OutFile '{}' \
-                -UseBasicParsing -TimeoutSec 120 -MaximumRedirection 5 }} \
-             catch {{ if (Test-Path '{}') {{ Remove-Item -LiteralPath '{}' -Force }} ; throw }}",
-            escape_single_quote(script_url),
-            escape_single_quote(&display_path(&script_path)),
-            escape_single_quote(&display_path(&script_path)),
-            escape_single_quote(&display_path(&script_path))
-        ));
-    let download_output = match run_command_with_timeout(download, DOWNLOAD_TIMEOUT) {
-        Some(output) => output,
-        None => {
+    let mut combined = String::new();
+    let mut updated_via_native = false;
+    if is_update {
+        if let Some(Ok((already_latest, version, native_output))) =
+            try_native_antigravity_update(app, tool, &staging)
+        {
+            if already_latest && verify_installed_tool(app, tool).is_ok() {
+                let _ = remove_dir_all_retry(&staging);
+                let out = if native_output.trim().is_empty() {
+                    format!("当前版本 {} 已是最新，跳过重复部署。", version)
+                } else {
+                    native_output
+                };
+                persist_action_state(app, tool, true, Some(script_url.to_string()), &out)?;
+                return Ok(ToolCommandResult {
+                    tool_id: tool.id.clone(),
+                    action: "update".to_string(),
+                    success: true,
+                    message: format!("{} 已是最新版本（{}）", tool.name, version),
+                    output: out,
+                });
+            }
+            combined = native_output;
+            updated_via_native = true;
+        }
+    }
+
+    if !updated_via_native {
+        // Download the PowerShell script
+        let mut download = Command::new("powershell.exe");
+        download
+            .arg("-NoProfile")
+            .arg("-ExecutionPolicy")
+            .arg("Bypass")
+            .arg("-Command")
+            .arg(format!(
+                "$ProgressPreference = 'SilentlyContinue'; \
+                 try {{ Invoke-WebRequest -Uri '{}' -OutFile '{}' \
+                    -UseBasicParsing -TimeoutSec 120 -MaximumRedirection 5 }} \
+                 catch {{ if (Test-Path '{}') {{ Remove-Item -LiteralPath '{}' -Force }} ; throw }}",
+                escape_single_quote(script_url),
+                escape_single_quote(&display_path(&script_path)),
+                escape_single_quote(&display_path(&script_path)),
+                escape_single_quote(&display_path(&script_path))
+            ));
+        let download_output = match run_command_with_timeout(download, DOWNLOAD_TIMEOUT) {
+            Some(output) => output,
+            None => {
+                let _ = remove_dir_all_retry(&staging);
+                let combined = format!("{} 脚本下载超时，请检查网络后重试。", tool.name);
+                persist_action_state(app, tool, false, Some(script_url.to_string()), &combined)?;
+                return Ok(ToolCommandResult {
+                    tool_id: tool.id.clone(),
+                    action: "install".to_string(),
+                    success: false,
+                    message: format!("{} 脚本下载超时", tool.name),
+                    output: combined,
+                });
+            }
+        };
+        if !download_output.status.success() {
             let _ = remove_dir_all_retry(&staging);
-            let combined = format!("{} 脚本下载超时，请检查网络后重试。", tool.name);
+            let combined = command_output(&download_output);
             persist_action_state(app, tool, false, Some(script_url.to_string()), &combined)?;
             return Ok(ToolCommandResult {
                 tool_id: tool.id.clone(),
                 action: "install".to_string(),
                 success: false,
-                message: format!("{} 脚本下载超时", tool.name),
+                message: format!("{} 脚本下载失败", tool.name),
                 output: combined,
             });
         }
-    };
-    if !download_output.status.success() {
-        let _ = remove_dir_all_retry(&staging);
-        let combined = command_output(&download_output);
-        persist_action_state(app, tool, false, Some(script_url.to_string()), &combined)?;
-        return Ok(ToolCommandResult {
-            tool_id: tool.id.clone(),
-            action: "install".to_string(),
-            success: false,
-            message: format!("{} 脚本下载失败", tool.name),
-            output: combined,
-        });
-    }
-    if let Err(error) = verify_download_integrity(tool, &script_path) {
-        let _ = remove_dir_all_retry(&staging);
-        let combined = error.to_string();
-        persist_action_state(app, tool, false, Some(script_url.to_string()), &combined)?;
-        return Ok(ToolCommandResult {
-            tool_id: tool.id.clone(),
-            action: "install".to_string(),
-            success: false,
-            message: format!("{} 脚本校验失败", tool.name),
-            output: combined,
-        });
-    }
-
-    // Install into host-local staging first. Both the destination and TEMP
-    // stay off the removable drive until the binary has passed its first
-    // version probe.
-    let mut run = Command::new("powershell.exe");
-    run.arg("-NoProfile")
-        .arg("-ExecutionPolicy")
-        .arg("Bypass")
-        .arg("-File")
-        .arg(display_path(&script_path))
-        .arg("--dir")
-        .arg(display_path(&staging));
-    for arg in &tool.install.script_args {
-        run.arg(arg);
-    }
-
-    apply_portable_env(app, &mut run);
-    let host_temp = display_path(&env::temp_dir());
-    run.env("TEMP", &host_temp).env("TMP", &host_temp);
-
-    let run_output = match run_command_with_timeout(run, SCRIPT_INSTALL_TIMEOUT) {
-        Some(output) => output,
-        None => {
+        if let Err(error) = verify_download_integrity(tool, &script_path) {
             let _ = remove_dir_all_retry(&staging);
-            let combined = format!("{} 安装脚本执行超时，请检查脚本源后重试。", tool.name);
+            let combined = error.to_string();
             persist_action_state(app, tool, false, Some(script_url.to_string()), &combined)?;
             return Ok(ToolCommandResult {
                 tool_id: tool.id.clone(),
                 action: "install".to_string(),
                 success: false,
-                message: format!("{} 安装脚本执行超时", tool.name),
+                message: format!("{} 脚本校验失败", tool.name),
                 output: combined,
             });
         }
-    };
-    let mut combined = command_output(&run_output);
 
-    // The installer script itself is not part of the deployed tool tree.
-    let _ = fs::remove_file(&script_path);
-
-    if !run_output.status.success() {
-        let _ = remove_dir_all_retry(&staging);
-        persist_action_state(app, tool, false, Some(script_url.to_string()), &combined)?;
-        return Ok(ToolCommandResult {
-            tool_id: tool.id.clone(),
-            action: "install".to_string(),
-            success: false,
-            message: format!("{} 安装脚本执行失败", tool.name),
-            output: combined,
-        });
-    }
-
-    if let Err(error) = verify_tool_at_root(app, tool, &staging, POST_DEPLOY_VERIFY_TIMEOUT) {
-        if !combined.is_empty() {
-            combined.push('\n');
+        // Install into host-local staging first. Both the destination and TEMP
+        // stay off the removable drive until the binary has passed its first
+        // version probe.
+        let mut run = Command::new("powershell.exe");
+        run.arg("-NoProfile")
+            .arg("-ExecutionPolicy")
+            .arg("Bypass")
+            .arg("-File")
+            .arg(display_path(&script_path))
+            .arg("--dir")
+            .arg(display_path(&staging));
+        for arg in &tool.install.script_args {
+            run.arg(arg);
         }
-        combined.push_str(&format!("本机 staging 验证失败：{}", error));
-        let _ = remove_dir_all_retry(&staging);
-        persist_action_state(app, tool, false, Some(script_url.to_string()), &combined)?;
-        return Ok(ToolCommandResult {
-            tool_id: tool.id.clone(),
-            action: "install".to_string(),
-            success: false,
-            message: format!("{} 安装后验证失败", tool.name),
-            output: combined,
-        });
+
+        apply_portable_env(app, &mut run);
+        let host_temp = display_path(&env::temp_dir());
+        run.env("TEMP", &host_temp).env("TMP", &host_temp);
+
+        let run_output = match run_command_with_timeout(run, SCRIPT_INSTALL_TIMEOUT) {
+            Some(output) => output,
+            None => {
+                let _ = remove_dir_all_retry(&staging);
+                let combined = format!("{} 安装脚本执行超时，请检查脚本源后重试。", tool.name);
+                persist_action_state(app, tool, false, Some(script_url.to_string()), &combined)?;
+                return Ok(ToolCommandResult {
+                    tool_id: tool.id.clone(),
+                    action: "install".to_string(),
+                    success: false,
+                    message: format!("{} 安装脚本执行超时", tool.name),
+                    output: combined,
+                });
+            }
+        };
+        combined = command_output(&run_output);
+
+        // The installer script itself is not part of the deployed tool tree.
+        let _ = fs::remove_file(&script_path);
+
+        if !run_output.status.success() {
+            let _ = remove_dir_all_retry(&staging);
+            persist_action_state(app, tool, false, Some(script_url.to_string()), &combined)?;
+            return Ok(ToolCommandResult {
+                tool_id: tool.id.clone(),
+                action: "install".to_string(),
+                success: false,
+                message: format!("{} 安装脚本执行失败", tool.name),
+                output: combined,
+            });
+        }
+
+        if let Err(error) = verify_tool_at_root(app, tool, &staging, POST_DEPLOY_VERIFY_TIMEOUT) {
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str(&format!("本机 staging 验证失败：{}", error));
+            let _ = remove_dir_all_retry(&staging);
+            persist_action_state(app, tool, false, Some(script_url.to_string()), &combined)?;
+            return Ok(ToolCommandResult {
+                tool_id: tool.id.clone(),
+                action: "install".to_string(),
+                success: false,
+                message: format!("{} 安装后验证失败", tool.name),
+                output: combined,
+            });
+        }
     }
 
     if let Err(error) = swap_staged_install_into_place(app, tool, &staging) {
@@ -2388,6 +3349,51 @@ fn uninstall_tool(app: &AppState, tool: &ToolDefinition) -> Result<ToolCommandRe
     })
 }
 
+fn verify_npm_bin_target_exists(base: &Path, tool: &ToolDefinition) -> Result<(), String> {
+    let Some(package_spec) = tool.package_name.as_deref() else {
+        return Ok(());
+    };
+    let Ok(package_name) = npm_package_name(package_spec) else {
+        return Ok(());
+    };
+    let pkg_dir = base.join("node_modules").join(&package_name);
+    let pkg_json = pkg_dir.join("package.json");
+    let Ok(raw) = fs::read_to_string(&pkg_json) else {
+        return Ok(());
+    };
+    let Ok(metadata) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Ok(());
+    };
+    let preferred = tool
+        .host_version_command
+        .first()
+        .map(String::as_str)
+        .filter(|value| !value.trim().is_empty());
+    let target_rel = match metadata.get("bin") {
+        Some(serde_json::Value::String(s)) => Some(s.as_str()),
+        Some(serde_json::Value::Object(map)) => preferred
+            .and_then(|key| map.get(key).and_then(|v| v.as_str()))
+            .or_else(|| {
+                if map.len() == 1 {
+                    map.values().next().and_then(|v| v.as_str())
+                } else {
+                    None
+                }
+            }),
+        _ => None,
+    };
+    if let Some(rel) = target_rel {
+        let target_path = pkg_dir.join(rel.replace('/', "\\"));
+        if !target_path.is_file() {
+            return Err(format!(
+                "{} 缺少核心入口文件（{}），请重新安装或更新修复",
+                tool.name, rel
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn tool_view(
     app: &AppState,
     tool: &ToolDefinition,
@@ -2395,7 +3401,12 @@ fn tool_view(
     force: bool,
 ) -> Result<ToolView, AppError> {
     let base = app.path(&tool.base_path);
-    let launch = find_existing_path(&base, &tool.bin_paths);
+    let bundle_meta = load_portable_bundle_meta(&base);
+    let launch = if bundle_meta.is_some() {
+        Some(base.join(PORTABLE_BUNDLE_ARCHIVE))
+    } else {
+        find_existing_path(&base, &tool.bin_paths)
+    };
     let mut status = if launch.is_some() {
         ToolStatus::Ready
     } else if base.exists() {
@@ -2411,6 +3422,14 @@ fn tool_view(
             current_error = Some(error.chars().take(2000).collect());
         } else {
             persisted.last_error = None;
+        }
+    } else if status == ToolStatus::Ready
+        && bundle_meta.is_none()
+        && tool.install.install_type == InstallType::Npm
+    {
+        if let Err(error) = verify_npm_bin_target_exists(&base, tool) {
+            status = ToolStatus::Partial;
+            current_error = Some(error);
         }
     }
     let detected_version = if status == ToolStatus::Ready {
@@ -2464,6 +3483,8 @@ fn tool_view(
     let host_available = host_version.is_some();
     state.tools.insert(tool.id.clone(), persisted.clone());
 
+    let local_run_cache = is_local_run_tool_def(app, tool);
+
     Ok(ToolView {
         id: tool.id.clone(),
         name: tool.name.clone(),
@@ -2479,6 +3500,7 @@ fn tool_view(
         launch_path: launch.map(|path| display_path(&path)),
         host_available,
         host_version,
+        local_run_cache,
         last_error: persisted.last_error,
     })
 }
@@ -2691,6 +3713,11 @@ fn read_pipe_capped<R: Read>(pipe: &mut R) -> Vec<u8> {
 }
 
 fn detect_version(app: &AppState, tool: &ToolDefinition) -> Option<String> {
+    // Fast path: single-archive portable bundle stores exact version in metadata.
+    if let Some(meta) = load_portable_bundle_meta(&app.path(&tool.base_path)) {
+        return Some(meta.version);
+    }
+
     // Fast path: if this tool has a package_name, try to read its package.json directly
     // (from the portable tree — that is the source of truth for installed version).
     if let Some(pkg_name) = &tool.package_name {
@@ -2724,13 +3751,22 @@ fn detect_version(app: &AppState, tool: &ToolDefinition) -> Option<String> {
     }
     command.current_dir(&tool_root);
     apply_portable_env(app, &mut command);
+    command
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
+        .env("PORTABLE_AI_DISABLE_AUTO_UPDATE", "1");
+    if freebuff_family_package(tool).is_some() {
+        let bin_cache = display_path(&host_run_cache_dir(&format!("{}-bin", tool.id)));
+        command.env("PORTABLE_AI_BIN_CACHE_DIR", bin_cache);
+    }
     // Bun standalones are happier with TEMP on the host SSD.
     if is_local_run_tool(app, &tool.id) {
         let host_temp = display_path(&env::temp_dir());
         command.env("TEMP", &host_temp).env("TMP", &host_temp);
     }
     prepend_portable_paths(app, &mut command);
-    run_command_with_timeout(command, std::time::Duration::from_secs(3))
+    // Standalone binaries like agy.exe (~190MB) can take several seconds to
+    // cold-load from a slow USB flash volume; allow 15s before timing out.
+    run_command_with_timeout(command, std::time::Duration::from_secs(15))
         .and_then(|output| {
             if output.status.success() {
                 Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
@@ -2803,11 +3839,13 @@ pub fn get_marketplace_tools(app: &AppState) -> Result<Vec<MarketplaceTool>, App
             let in_manifest = manifest.tools.iter().any(|t| t.id == tool.id)
                 || manifest.tools.iter().any(|t| t.id == custom_id);
             let installed = manifest.tools.iter().any(|t| {
+                let base = app.path(&t.base_path);
                 (t.id == tool.id || t.id == custom_id)
-                    && app.path(&t.base_path).exists()
-                    && t.bin_paths
-                        .iter()
-                        .any(|bin| app.path(&t.base_path).join(bin.replace('/', "\\")).exists())
+                    && base.exists()
+                    && (load_portable_bundle_meta(&base).is_some()
+                        || t.bin_paths
+                            .iter()
+                            .any(|bin| base.join(bin.replace('/', "\\")).exists()))
             });
             MarketplaceTool {
                 id: tool.id,
@@ -2850,7 +3888,7 @@ pub fn install_marketplace_tool(
         .iter()
         .find(|t| t.id == id || t.id == custom_tool_id)
     {
-        return install_tool(app, &manifest, &settings, tool, timeout);
+        return install_tool(app, &manifest, &settings, tool, timeout, false);
     }
 
     // Not in manifest, add as custom tool first, then install
@@ -2865,7 +3903,7 @@ pub fn install_marketplace_tool(
 
     let updated_manifest = load_manifest(app)?;
     if let Some(tool) = updated_manifest.tools.iter().find(|t| t.id == new_tool_id) {
-        return install_tool(app, &updated_manifest, &settings, tool, timeout);
+        return install_tool(app, &updated_manifest, &settings, tool, timeout, false);
     }
 
     Err(AppError::Message(format!(
@@ -2904,6 +3942,14 @@ fn host_executable_path(executable: &str) -> Option<String> {
 }
 
 fn host_system_path() -> Option<String> {
+    if let Ok(guard) = HOST_PATH_CACHE.lock() {
+        if let Some((captured_at, cached)) = guard.as_ref() {
+            if captured_at.elapsed() < HOST_PATH_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+
     // PowerShell to read the Machine + User PATH (i.e. the host's PATH as seen
     // by a freshly spawned cmd window), so portable PATH prepends do not leak.
     let mut command = Command::new("powershell.exe");
@@ -2916,16 +3962,23 @@ fn host_system_path() -> Option<String> {
             "[Environment]::GetEnvironmentVariable('Path','Machine') + ';' + \
              [Environment]::GetEnvironmentVariable('Path','User')",
         );
-    let output = run_command_with_timeout(command, std::time::Duration::from_secs(5))?;
-    if !output.status.success() {
-        return None;
+    let resolved =
+        run_command_with_timeout(command, std::time::Duration::from_secs(5)).and_then(|output| {
+            if !output.status.success() {
+                return None;
+            }
+            let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if value.is_empty() || value == ";" {
+                None
+            } else {
+                Some(value)
+            }
+        });
+
+    if let Ok(mut guard) = HOST_PATH_CACHE.lock() {
+        *guard = Some((std::time::Instant::now(), resolved.clone()));
     }
-    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if value.is_empty() || value == ";" {
-        None
-    } else {
-        Some(value)
-    }
+    resolved
 }
 const CUSTOM_TOOLS_PATH: &str = "config/custom-tools.json";
 
@@ -3660,109 +4713,147 @@ fn flatten_single_root(destination: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
-fn push_path_check(
-    checks: &mut Vec<HealthCheck>,
-    id: &str,
-    label: &str,
-    path: &Path,
-    required: bool,
-) {
-    let exists = path.exists();
-    checks.push(HealthCheck {
-        id: id.to_string(),
-        label: label.to_string(),
-        status: if exists {
-            CheckStatus::Ok
-        } else if required {
-            CheckStatus::Error
-        } else {
-            CheckStatus::Warning
-        },
-        message: if exists {
-            display_path(path)
-        } else {
-            format!("缺失：{}", display_path(path))
-        },
-    });
+#[cfg(target_os = "windows")]
+fn query_disk_space(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            lp_directory_name: *const u16,
+            lp_free_bytes_available_to_caller: *mut u64,
+            lp_total_number_of_bytes: *mut u64,
+            lp_total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+    }
+    let clean = display_path(path);
+    let wide: Vec<u16> = std::ffi::OsStr::new(&clean)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut avail: u64 = 0;
+    let mut total: u64 = 0;
+    let mut free: u64 = 0;
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) };
+    if ok != 0 && total > 0 {
+        Some((avail, total))
+    } else {
+        None
+    }
 }
 
-fn package_integrity_checks(app: &AppState, node_view: Option<&ToolView>) -> Vec<HealthCheck> {
-    let mut checks = Vec::new();
-    for (id, label, relative, required) in [
-        ("launcher-start", "一键启动脚本", "Start.cmd", true),
-        ("readme-en", "英文说明文档", "README.md", true),
-        ("readme-zh", "中文说明文档", "README.zh-CN.md", true),
-        ("screenshot", "展示截图", "docs/screenshot.png", false),
-        ("config-manifest", "工具清单文件", MANIFEST_PATH, true),
-    ] {
-        push_path_check(&mut checks, id, label, &app.path(relative), required);
-    }
-    let marketplace_path = app.path(MARKETPLACE_PATH);
-    if marketplace_path.exists() {
-        push_path_check(
-            &mut checks,
-            "config-marketplace",
-            "工具市场文件",
-            &marketplace_path,
-            false,
-        );
+#[cfg(not(target_os = "windows"))]
+fn query_disk_space(_path: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+fn format_bytes_gb(bytes: u64) -> String {
+    let gb = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    if gb >= 1.0 {
+        format!("{:.1} GB", gb)
     } else {
-        checks.push(HealthCheck {
-            id: "config-marketplace".to_string(),
-            label: "工具市场文件".to_string(),
-            status: CheckStatus::Ok,
-            message: "缺失外部配置，已使用内置工具市场配置".to_string(),
-        });
+        let mb = bytes as f64 / (1024.0 * 1024.0);
+        format!("{:.0} MB", mb)
     }
+}
 
-    let root_exe = app.path("Portable-AI-Dev-Kit.exe");
-    let release_exe = app.path("src-tauri/target/release/portable-ai-dev-kit.exe");
-    let root_exists = root_exe.exists();
-    let release_exists = release_exe.exists();
-    checks.push(HealthCheck {
-        id: "portable-exe".to_string(),
-        label: "便携可执行文件".to_string(),
-        status: if root_exists || release_exists {
-            CheckStatus::Ok
-        } else {
-            CheckStatus::Warning
-        },
-        message: if root_exists {
-            display_path(&root_exe)
-        } else if release_exists {
-            display_path(&release_exe)
-        } else {
-            "缺失：根目录 Portable-AI-Dev-Kit.exe 或 release exe 至少需要一个".to_string()
-        },
-    });
+fn probe_disk_space(app: &AppState) -> Option<HealthCheck> {
+    let (avail, total) = query_disk_space(&app.root)?;
+    const MB: u64 = 1024 * 1024;
+    const GB: u64 = 1024 * MB;
+    let status = if avail < 500 * MB {
+        CheckStatus::Error
+    } else if avail < 2 * GB {
+        CheckStatus::Warning
+    } else {
+        CheckStatus::Ok
+    };
+    Some(HealthCheck {
+        id: "disk-space".to_string(),
+        label: "便携盘可用空间".to_string(),
+        status,
+        message: format!(
+            "可用 {} / 共 {}",
+            format_bytes_gb(avail),
+            format_bytes_gb(total)
+        ),
+    })
+}
 
+fn portable_npm_health_check(app: &AppState, node_view: Option<&ToolView>) -> Option<HealthCheck> {
     let node_root = app.path("apps/node");
-    if node_root.exists() {
-        let npm = match node_view {
-            Some(view) if view.status == ToolStatus::Ready => Ok("启动检查通过".to_string()),
-            Some(view) => Err(view
-                .last_error
-                .clone()
-                .unwrap_or_else(|| "Node/npm 未就绪".into())),
-            None => validate_portable_npm(app),
-        };
-        match npm {
-            Ok(version) => checks.push(HealthCheck {
-                id: "portable-npm".to_string(),
-                label: "便携 npm".to_string(),
-                status: CheckStatus::Ok,
-                message: format!("npm {}", version),
-            }),
-            Err(error) => checks.push(HealthCheck {
-                id: "portable-npm".to_string(),
-                label: "便携 npm".to_string(),
-                status: CheckStatus::Error,
-                message: error,
-            }),
+    if !node_root.exists() {
+        return None;
+    }
+    let npm = match node_view {
+        Some(view) if view.status == ToolStatus::Ready => Ok("就绪".to_string()),
+        Some(view) => Err(view
+            .last_error
+            .clone()
+            .unwrap_or_else(|| "Node/npm 未就绪".into())),
+        None => validate_portable_npm(app),
+    };
+    Some(match npm {
+        Ok(version) => HealthCheck {
+            id: "portable-npm".to_string(),
+            label: "便携 Node/npm".to_string(),
+            status: CheckStatus::Ok,
+            message: format!("npm {}", version),
+        },
+        Err(error) => HealthCheck {
+            id: "portable-npm".to_string(),
+            label: "便携 Node/npm".to_string(),
+            status: CheckStatus::Error,
+            message: error,
+        },
+    })
+}
+
+fn stale_backup_health_check(app: &AppState) -> Option<HealthCheck> {
+    let extract_dir = app.path("cache/extract");
+    let entries = fs::read_dir(extract_dir).ok()?;
+    let mut backups = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.ends_with("-backup") {
+            backups.push(name);
         }
     }
+    if backups.is_empty() {
+        return None;
+    }
+    backups.sort();
+    Some(HealthCheck {
+        id: "stale-backups".to_string(),
+        label: "残留更新备份".to_string(),
+        status: CheckStatus::Warning,
+        message: format!(
+            "发现未清理的更新备份（{}），对应工具上次更新可能中断",
+            backups.join(", ")
+        ),
+    })
+}
 
-    checks
+fn local_run_cache_health_check(app: &AppState, tools: &[ToolView]) -> Option<HealthCheck> {
+    let registry = load_local_run_registry(app);
+    if registry.tools.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = registry
+        .tools
+        .keys()
+        .map(|id| {
+            tools
+                .iter()
+                .find(|t| &t.id == id)
+                .map(|t| t.name.clone())
+                .unwrap_or_else(|| id.clone())
+        })
+        .collect();
+    Some(HealthCheck {
+        id: "local-run-cache".to_string(),
+        label: "本机 SSD 运行缓存".to_string(),
+        status: CheckStatus::Ok,
+        message: format!("已启用：{}", names.join("、")),
+    })
 }
 
 /// Probe the portable root's small-file write speed by writing and deleting
@@ -3843,41 +4934,6 @@ fn probe_write_speed(app: &AppState, force: bool) -> Option<HealthCheck> {
         status,
         message,
     })
-}
-
-fn download_integrity_checks(manifest: &Manifest) -> Vec<HealthCheck> {
-    manifest
-        .tools
-        .iter()
-        .filter(|tool| {
-            matches!(
-                tool.install.install_type,
-                InstallType::Archive | InstallType::PowershellScript
-            )
-        })
-        .map(|tool| {
-            let has_hash = tool
-                .install
-                .sha256
-                .as_deref()
-                .map(|value| !value.trim().is_empty())
-                .unwrap_or(false);
-            HealthCheck {
-                id: format!("download-integrity-{}", tool.id),
-                label: format!("{} 下载完整性", tool.name),
-                status: if has_hash {
-                    CheckStatus::Ok
-                } else {
-                    CheckStatus::Warning
-                },
-                message: if has_hash {
-                    "已配置 SHA-256 校验".to_string()
-                } else {
-                    "未配置固定 SHA-256；下载时将使用 HTTPS 传输加密校验".to_string()
-                },
-            }
-        })
-        .collect()
 }
 
 fn summarize_checks(checks: &[HealthCheck]) -> HealthSummary {
@@ -4311,6 +5367,7 @@ mod tests {
             &settings,
             &tool,
             std::time::Duration::from_secs(5),
+            false,
         );
         let _ = fs::remove_file(
             env::temp_dir()
@@ -4932,7 +5989,7 @@ async function checkForUpdates(runningProcess, exitListener) {
     }
 
     #[test]
-    fn health_warns_when_remote_install_lacks_sha256() {
+    fn health_omits_static_download_integrity_checks() {
         let (_temp, app) = fixture();
         fs::write(
             app.path(MANIFEST_PATH),
@@ -4952,14 +6009,14 @@ async function checkForUpdates(runningProcess, exitListener) {
         )
         .unwrap();
         let dashboard = get_dashboard(&app, false).unwrap();
-        let check = dashboard
-            .health
-            .checks
-            .iter()
-            .find(|check| check.id == "download-integrity-node")
-            .expect("download integrity check missing");
-        assert_eq!(check.status, CheckStatus::Warning);
-        assert!(check.message.contains("SHA-256"));
+        assert!(
+            !dashboard
+                .health
+                .checks
+                .iter()
+                .any(|check| check.id.starts_with("download-integrity-")),
+            "static download integrity checks should not clutter UI health panel"
+        );
     }
 
     #[test]
@@ -5047,6 +6104,73 @@ async function checkForUpdates(runningProcess, exitListener) {
         let (_temp, app) = fixture();
         let error = save_settings(&app, "unknown", "workspace", false, 600).unwrap_err();
         assert!(error.to_string().contains("未知网络模式"));
+    }
+
+    fn freebuff_patch_fixture() -> (tempfile::TempDir, AppState, ToolDefinition) {
+        let (_temp, app) = fixture();
+        let tool: ToolDefinition = serde_json::from_str(
+            r#"{
+            "id":"custom-freebuff", "name":"freebuff", "kind":"ai-cli",
+            "required":false, "basePath":"tools/custom/custom-freebuff",
+            "packageName":"freebuff", "binPaths":["node_modules/.bin/freebuff.cmd"],
+            "install":{"type":"npm","dependsOn":["node"],"urls":{}}
+        }"#,
+        )
+        .unwrap();
+        let index = app.path(&tool.base_path).join("node_modules/freebuff");
+        fs::create_dir_all(&index).unwrap();
+        (_temp, app, tool)
+    }
+
+    #[test]
+    fn freebuff_patch_skips_rewritten_releases_instead_of_failing() {
+        let (_temp, app, tool) = freebuff_patch_fixture();
+        let index_path = app
+            .path(&tool.base_path)
+            .join("node_modules/freebuff/index.js");
+        // Simulates the rewritten 0.0.17x codebase: none of the old anchors.
+        fs::write(&index_path, "const x = 1\n").unwrap();
+        let result = patch_freebuff_index(&app, &tool).unwrap();
+        let note = result.unwrap();
+        assert!(note.contains("跳过"), "{note}");
+        assert_eq!(fs::read_to_string(&index_path).unwrap(), "const x = 1\n");
+    }
+
+    #[test]
+    fn freebuff_patch_still_applies_to_legacy_release() {
+        let (_temp, app, tool) = freebuff_patch_fixture();
+        let index_path = app
+            .path(&tool.base_path)
+            .join("node_modules/freebuff/index.js");
+        fs::write(
+            &index_path,
+            r#"const zlib = require('zlib')
+  res.on('data', (chunk) => { downloadedSize += chunk.length })
+  await res.pipe(zlib.createGunzip())
+
+  const tempBinaryPath = path.join(CONFIG.tempDownloadDir, CONFIG.binaryName)
+async function checkForUpdates(runningProcess, exitListener) {
+  try {
+    if (true) {
+            runningProcess.kill('SIGKILL')
+    }
+        runningProcess.kill('SIGTERM')
+  } catch (error) {
+    // Ignore update failures
+  }
+}"#,
+        )
+        .unwrap();
+        let result = patch_freebuff_index(&app, &tool).unwrap();
+        let note = result.unwrap();
+        assert!(note.contains("stream pipeline patched"), "{note}");
+        assert!(note.contains("update restart patched"), "{note}");
+        let patched = fs::read_to_string(&index_path).unwrap();
+        assert!(patched.contains("Portable AI Dev Kit stream patch"));
+        assert!(patched.contains("Portable AI Dev Kit update restart patch"));
+        // Idempotent: a second pass must not re-patch.
+        let again = patch_freebuff_index(&app, &tool).unwrap().unwrap();
+        assert!(again.contains("already present"), "{again}");
     }
 
     #[test]
@@ -5365,7 +6489,7 @@ async function checkForUpdates(runningProcess, exitListener) {
     }
 
     #[test]
-    fn health_reports_marketplace_config_check() {
+    fn health_omits_marketplace_config_check_when_valid() {
         let (_temp, app) = fixture();
         fs::write(
             app.path(MARKETPLACE_PATH),
@@ -5374,7 +6498,7 @@ async function checkForUpdates(runningProcess, exitListener) {
         .unwrap();
 
         let health = check_health(&app).unwrap();
-        assert!(health
+        assert!(!health
             .checks
             .iter()
             .any(|check| check.id == "marketplace-config"));
@@ -5401,46 +6525,364 @@ async function checkForUpdates(runningProcess, exitListener) {
     }
 
     #[test]
-    fn health_reports_package_integrity_checks() {
+    fn health_omits_static_doc_and_template_checks() {
         let (_temp, app) = fixture();
         fs::remove_file(app.path("Start.cmd")).unwrap();
         fs::remove_file(app.path("Portable-AI-Dev-Kit.exe")).unwrap();
         let dashboard = get_dashboard(&app, false).unwrap();
 
-        let start_check = dashboard
+        for obsolete_id in [
+            "launcher-start",
+            "readme-en",
+            "readme-zh",
+            "screenshot",
+            "portable-exe",
+            "config-manifest",
+            "config-marketplace",
+        ] {
+            assert!(
+                !dashboard
+                    .health
+                    .checks
+                    .iter()
+                    .any(|check| check.id == obsolete_id),
+                "obsolete static check {obsolete_id} should be removed"
+            );
+        }
+        assert!(dashboard
             .health
             .checks
             .iter()
-            .find(|check| check.id == "launcher-start")
-            .expect("launcher check missing");
-        assert_eq!(start_check.status, CheckStatus::Error);
-
-        let exe_check = dashboard
-            .health
-            .checks
-            .iter()
-            .find(|check| check.id == "portable-exe")
-            .expect("exe check missing");
-        assert_eq!(exe_check.status, CheckStatus::Warning);
+            .any(|check| check.id == "root-writable"));
     }
 
     #[test]
-    fn package_integrity_passes_when_required_files_exist() {
+    fn health_reports_stale_backups_and_disk_space() {
         let (_temp, app) = fixture();
-        fs::write(app.path("Start.cmd"), "@echo off").unwrap();
-        fs::write(app.path("README.md"), "readme").unwrap();
-        fs::write(app.path("README.zh-CN.md"), "readme").unwrap();
-        fs::write(app.path("Portable-AI-Dev-Kit.exe"), "").unwrap();
+        fs::create_dir_all(app.path("cache/extract/pi-backup")).unwrap();
 
-        let health = check_health(&app).unwrap();
-        for id in ["launcher-start", "readme-en", "readme-zh", "portable-exe"] {
-            let check = health
+        let dashboard = get_dashboard(&app, false).unwrap();
+        let backup_check = dashboard
+            .health
+            .checks
+            .iter()
+            .find(|check| check.id == "stale-backups")
+            .expect("stale backup warning missing");
+        assert_eq!(backup_check.status, CheckStatus::Warning);
+        assert!(backup_check.message.contains("pi-backup"));
+
+        #[cfg(target_os = "windows")]
+        {
+            let space = dashboard
+                .health
                 .checks
                 .iter()
-                .find(|check| check.id == id)
-                .expect("package check missing");
-            assert_eq!(check.status, CheckStatus::Ok);
+                .find(|check| check.id == "disk-space")
+                .expect("disk space check missing");
+            assert!(space.message.contains("可用"));
         }
+    }
+
+    #[test]
+    fn incremental_sync_and_diff_rollback_restore_exact_tree() {
+        let (_temp, app) = fixture();
+        let tool = ToolDefinition {
+            id: "pi".to_string(),
+            name: "Pi Coding Agent".to_string(),
+            kind: ToolKind::AiCli,
+            required: false,
+            base_path: "tools/pi".to_string(),
+            package_name: Some("@earendil-works/pi-coding-agent@latest".to_string()),
+            version_command: vec![],
+            host_version_command: vec![],
+            bin_paths: vec![],
+            run_command: vec![],
+            login_command: vec![],
+            install: InstallDefinition {
+                install_type: InstallType::Npm,
+                depends_on: vec![],
+                archive_name: None,
+                installer_type: None,
+                urls: BTreeMap::new(),
+                script_url: None,
+                script_args: vec![],
+                sha256: None,
+            },
+        };
+
+        let destination = app.path(&tool.base_path);
+        fs::create_dir_all(destination.join("node_modules/unchanged")).unwrap();
+        fs::create_dir_all(destination.join("node_modules/changed")).unwrap();
+        fs::create_dir_all(destination.join("node_modules/removed")).unwrap();
+        fs::write(destination.join("node_modules/unchanged/a.js"), "same").unwrap();
+        fs::write(destination.join("node_modules/changed/b.js"), "old-b").unwrap();
+        fs::write(destination.join("node_modules/removed/c.js"), "old-c").unwrap();
+
+        let staging = create_host_staging_dir(&tool, "diff-sync-test").unwrap();
+        fs::create_dir_all(staging.join("node_modules/unchanged")).unwrap();
+        fs::create_dir_all(staging.join("node_modules/changed")).unwrap();
+        fs::create_dir_all(staging.join("node_modules/added")).unwrap();
+        fs::write(staging.join("node_modules/unchanged/a.js"), "same").unwrap();
+        fs::write(staging.join("node_modules/changed/b.js"), "new-b").unwrap();
+        fs::write(staging.join("node_modules/added/d.js"), "new-d").unwrap();
+
+        let backup = app.path("cache/extract/pi-backup");
+        incremental_sync_with_backup(&staging, &destination, &backup).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(destination.join("node_modules/unchanged/a.js")).unwrap(),
+            "same"
+        );
+        assert_eq!(
+            fs::read_to_string(destination.join("node_modules/changed/b.js")).unwrap(),
+            "new-b"
+        );
+        assert_eq!(
+            fs::read_to_string(destination.join("node_modules/added/d.js")).unwrap(),
+            "new-d"
+        );
+        assert!(!destination.join("node_modules/removed/c.js").exists());
+        // Unchanged file must NOT be backed up.
+        assert!(!backup.join("files/node_modules/unchanged/a.js").exists());
+        assert!(backup.join("files/node_modules/changed/b.js").exists());
+        assert!(backup.join("files/node_modules/removed/c.js").exists());
+
+        // Rollback must restore removed & changed files and delete newly added files.
+        rollback_staged_install(&app, &tool).unwrap();
+        assert_eq!(
+            fs::read_to_string(destination.join("node_modules/unchanged/a.js")).unwrap(),
+            "same"
+        );
+        assert_eq!(
+            fs::read_to_string(destination.join("node_modules/changed/b.js")).unwrap(),
+            "old-b"
+        );
+        assert_eq!(
+            fs::read_to_string(destination.join("node_modules/removed/c.js")).unwrap(),
+            "old-c"
+        );
+        assert!(!destination.join("node_modules/added/d.js").exists());
+        assert!(!backup.exists());
+
+        let _ = remove_dir_all_retry(&staging);
+    }
+
+    #[test]
+    fn freebuff_launcher_patch_guards_startup_and_adds_bin_cache() {
+        let (_temp, app, tool) = freebuff_patch_fixture();
+        let launcher_path = app
+            .path(&tool.base_path)
+            .join("node_modules/freebuff/launcher.js");
+        fs::write(
+            &launcher_path,
+            r#"function createConfig() {
+    return {
+      requestTimeout: 20000,
+      downloadRequestTimeout: 120000,
+    }
+  }
+  async function getLatestVersion() {
+    const res = await httpGet(`https://registry.npmjs.org/${packageName}/latest`)
+  }
+  async function ensureBinaryReady() {
+    const currentVersion = getCurrentVersion()
+  }
+  function spawnInstalledBinary() {
+      child = spawn(CONFIG.binaryPath, process.argv.slice(2), {
+        stdio: 'inherit',
+      })
+  }
+  async function main() {
+    setTimeout(() => {
+      checkForUpdates(child, exitListener)
+    }, 100)
+  }
+"#,
+        )
+        .unwrap();
+
+        let note = patch_freebuff_launcher_at_root(&app.path(&tool.base_path), "freebuff")
+            .unwrap()
+            .unwrap();
+        assert!(
+            note.contains("ensureBinaryReady startup guard patched"),
+            "{note}"
+        );
+        assert!(
+            note.contains("background checkForUpdates guard patched"),
+            "{note}"
+        );
+        assert!(note.contains("local SSD binary cache patched"), "{note}");
+
+        let patched = fs::read_to_string(&launcher_path).unwrap();
+        assert!(patched.contains("requestTimeout: 300000,"));
+        assert!(patched.contains("downloadRequestTimeout: 300000,"));
+        assert!(patched.contains("PORTABLE_AI_DISABLE_AUTO_UPDATE"));
+        assert!(patched.contains("PORTABLE_AI_DISABLE_BG_UPDATE"));
+        assert!(patched.contains("PORTABLE_AI_BIN_CACHE_DIR"));
+        assert!(patched.contains("NPM_CONFIG_REGISTRY"));
+
+        // Idempotent second pass.
+        let again = patch_freebuff_launcher_at_root(&app.path(&tool.base_path), "freebuff")
+            .unwrap()
+            .unwrap();
+        assert!(again.contains("already present"), "{again}");
+    }
+
+    #[test]
+    fn archive_version_matcher_identifies_installed_runtimes() {
+        assert!(archive_matches_installed_version(
+            "node-v24.11.1-win-x64.zip",
+            "v24.11.1"
+        ));
+        assert!(archive_matches_installed_version(
+            "mingit-2.53.0.2-64-bit.zip",
+            "git version 2.53.0.windows.2"
+        ));
+        assert!(!archive_matches_installed_version(
+            "node-v24.12.0-win-x64.zip",
+            "v24.11.1"
+        ));
+    }
+
+    #[test]
+    fn npm_update_spec_appends_latest_only_when_unversioned() {
+        assert_eq!(npm_update_spec("freebuff"), "freebuff@latest");
+        assert_eq!(npm_update_spec("freebuff@latest"), "freebuff@latest");
+        assert_eq!(npm_update_spec("freebuff@0.2.39"), "freebuff@0.2.39");
+        assert_eq!(npm_update_spec("@openai/codex"), "@openai/codex@latest");
+        assert_eq!(
+            npm_update_spec("@openai/codex@latest"),
+            "@openai/codex@latest"
+        );
+    }
+
+    #[test]
+    fn npm_tool_with_missing_declared_bin_target_is_marked_partial() {
+        let (_temp, app) = fixture();
+        let tool = ToolDefinition {
+            id: "pi".to_string(),
+            name: "Pi Coding Agent".to_string(),
+            kind: ToolKind::AiCli,
+            required: false,
+            base_path: "tools/pi".to_string(),
+            package_name: Some("@earendil-works/pi-coding-agent@latest".to_string()),
+            version_command: vec![
+                "node_modules/.bin/pi.cmd".to_string(),
+                "--version".to_string(),
+            ],
+            host_version_command: vec!["pi".to_string(), "--version".to_string()],
+            bin_paths: vec!["node_modules/.bin/pi.cmd".to_string()],
+            run_command: vec!["node_modules/.bin/pi.cmd".to_string()],
+            login_command: vec![],
+            install: InstallDefinition {
+                install_type: InstallType::Npm,
+                depends_on: vec!["node".to_string()],
+                archive_name: None,
+                installer_type: None,
+                urls: BTreeMap::new(),
+                script_url: None,
+                script_args: vec![],
+                sha256: None,
+            },
+        };
+        let base = app.path(&tool.base_path);
+        fs::create_dir_all(base.join("node_modules/.bin")).unwrap();
+        fs::write(base.join("node_modules/.bin/pi.cmd"), "@echo off").unwrap();
+        let pkg_dir = base.join("node_modules/@earendil-works/pi-coding-agent");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(
+            pkg_dir.join("package.json"),
+            r#"{"name":"@earendil-works/pi-coding-agent","version":"1.10.0","bin":{"pi":"dist/bundle/cli.js"}}"#,
+        )
+        .unwrap();
+
+        let mut state = ToolStateFile::default();
+        let view = tool_view(&app, &tool, &mut state, false).unwrap();
+        assert_eq!(view.status, ToolStatus::Partial);
+        assert!(view
+            .last_error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("dist/bundle/cli.js"));
+    }
+
+    #[test]
+    fn portable_bundle_pack_and_hydrate_round_trip() {
+        let (_temp, app) = fixture();
+        let tool = ToolDefinition {
+            id: "test-bundle-pi".to_string(),
+            name: "Bundle Pi".to_string(),
+            kind: ToolKind::AiCli,
+            required: false,
+            base_path: "tools/test-bundle-pi".to_string(),
+            package_name: Some("bundle-pi@latest".to_string()),
+            version_command: vec!["node_modules/.bin/bundle-pi.cmd".to_string()],
+            host_version_command: vec![],
+            bin_paths: vec!["node_modules/.bin/bundle-pi.cmd".to_string()],
+            run_command: vec!["node_modules/.bin/bundle-pi.cmd".to_string()],
+            login_command: vec![],
+            install: InstallDefinition {
+                install_type: InstallType::Npm,
+                depends_on: vec![],
+                archive_name: None,
+                installer_type: None,
+                urls: BTreeMap::new(),
+                script_url: None,
+                script_args: vec![],
+                sha256: None,
+            },
+        };
+
+        let staging = create_host_staging_dir(&tool, "bundle-roundtrip").unwrap();
+        fs::create_dir_all(staging.join("node_modules/.bin")).unwrap();
+        fs::create_dir_all(staging.join("node_modules/bundle-pi")).unwrap();
+        fs::write(
+            staging.join("node_modules/.bin/bundle-pi.cmd"),
+            "@echo 2.5.0\r\n",
+        )
+        .unwrap();
+        fs::write(
+            staging.join("node_modules/bundle-pi/package.json"),
+            r#"{"name":"bundle-pi","version":"2.5.0"}"#,
+        )
+        .unwrap();
+
+        let base = app.path(&tool.base_path);
+        fs::create_dir_all(&base).unwrap();
+        let archive = base.join(PORTABLE_BUNDLE_ARCHIVE);
+        pack_directory_to_tar_gz(&staging, &archive).unwrap();
+        let archive_size = fs::metadata(&archive).unwrap().len();
+        let meta = PortableBundleMeta {
+            version: "2.5.0".to_string(),
+            package_name: tool.package_name.clone(),
+            file_count: 2,
+            archive_size,
+            bin_paths: tool.bin_paths.clone(),
+        };
+        fs::write(
+            base.join(PORTABLE_BUNDLE_META),
+            serde_json::to_string_pretty(&meta).unwrap(),
+        )
+        .unwrap();
+
+        let mut state = ToolStateFile::default();
+        let view = tool_view(&app, &tool, &mut state, false).unwrap();
+        assert_eq!(view.status, ToolStatus::Ready);
+        assert_eq!(view.installed_version.as_deref(), Some("2.5.0"));
+        assert!(view.local_run_cache);
+
+        // Hydrate from portable-bundle.tar.gz into host SSD run-cache.
+        unregister_local_run_tool(&app, &tool.id);
+        let hydrated = ensure_local_run_cache(&app, &tool).unwrap();
+        assert!(hydrated.join("node_modules/.bin/bundle-pi.cmd").is_file());
+        assert_eq!(
+            read_run_cache_stamp(&hydrated).as_deref(),
+            Some(bundle_stamp(&meta).as_str())
+        );
+
+        unregister_local_run_tool(&app, &tool.id);
+        let _ = remove_dir_all_retry(&staging);
     }
 
     #[test]
@@ -5472,14 +6914,11 @@ async function checkForUpdates(runningProcess, exitListener) {
     fn missing_marketplace_config_uses_embedded_fallback_without_warning() {
         let (_temp, app) = fixture();
         let dashboard = get_dashboard(&app, false).unwrap();
-        let check = dashboard
+        assert!(!dashboard
             .health
             .checks
             .iter()
-            .find(|check| check.id == "config-marketplace")
-            .expect("marketplace file check missing");
-        assert_eq!(check.status, CheckStatus::Ok);
-        assert!(check.message.contains("内置工具市场配置"));
+            .any(|check| check.id == "marketplace-config"));
     }
 
     #[test]
